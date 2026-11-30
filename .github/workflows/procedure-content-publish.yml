@@ -1,0 +1,133 @@
+name: Publish explicitly approved procedure release
+
+'on':
+  workflow_dispatch:
+    inputs:
+      release_path:
+        description: Reviewed JSON under procedure-releases/ on the protected default branch
+        required: true
+        type: string
+      release_revision:
+        description: Exact reviewed lowercase release_revision SHA256
+        required: true
+        type: string
+      expected_generation:
+        description: Reviewed active generation (0 only for an approved new scope)
+        required: true
+        type: string
+      confirm_publication:
+        description: Explicitly authorize this publication after reviewing its revision and scope
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: procedure-content-production
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      vars.PROCEDURE_PUBLISHING_ENABLED == 'true' && inputs.confirm_publication
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: procedure-content-production
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      SOURCE: ${{ vars.PROCEDURE_SOURCE_NAMESPACE }}
+      ORGANIZATION: ${{ vars.PROCEDURE_ORGANIZATION_NAMESPACE }}
+      RELEASE_PATH: ${{ inputs.release_path }}
+      RELEASE_REVISION: ${{ inputs.release_revision }}
+      EXPECTED_GENERATION: ${{ inputs.expected_generation }}
+      CONFIRM_PUBLICATION: ${{ inputs.confirm_publication }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      PROCEDURE_PUBLISHING_ENABLED: ${{ vars.PROCEDURE_PUBLISHING_ENABLED }}
+      PROCEDURE_REDIS_HOST: ${{ vars.PROCEDURE_REDIS_HOST }}
+      PROCEDURE_REDIS_PORT: '10000'
+      PROCEDURE_REDIS_CLUSTER: 'true'
+      PROCEDURE_REDIS_LOCAL_TEST: 'false'
+      AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      PIP_INDEX_URL: https://packagefeedproxy.microsoft.io/pypi/simple/
+    defaults:
+      run:
+        shell: python
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, backported fixes
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Deny unauthorized contexts and missing operator dependencies
+        run: |
+          import os
+          from pathlib import Path
+          import runpy
+          policy = runpy.run_path("infra/procedures/workflow_policy.py")
+          policy["authorize"](os.environ)
+          policy["require_operator"](Path.cwd())
+          Path(".procedure-workflow").mkdir(mode=0o700)
+      - name: Stage exact reviewed bytes and validate offline before credentials are used
+        run: |
+          import os
+          import subprocess
+          import sys
+          subprocess.run([
+              sys.executable, "infra/procedures/prepare_workflow_release.py",
+              "--source", os.environ["SOURCE"], "--organization", os.environ["ORGANIZATION"],
+              "--release", os.environ["RELEASE_PATH"], "--revision", os.environ["RELEASE_REVISION"],
+              "--output", ".procedure-workflow/approved.json",
+          ], check=True)
+          subprocess.run([
+              sys.executable, "services/operator-agent/src/operator-router-aks/tools/procedure_release.py",
+              "--source", os.environ["SOURCE"], "--organization", os.environ["ORGANIZATION"],
+              "publish", "--release", ".procedure-workflow/approved.json",
+              "--expected-generation", os.environ["EXPECTED_GENERATION"], "--dry-run",
+          ], check=True)
+      - name: Install only publisher dependencies
+        run: |
+          import subprocess
+          import sys
+          subprocess.run([sys.executable, "-m", "pip", "install", "-r",
+              "services/operator-agent/src/operator-router-aks/requirements-distribution.txt"], check=True)
+      - name: Publish with scoped OIDC and compare-and-set
+        run: |
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          policy = __import__("runpy").run_path("infra/procedures/workflow_policy.py")
+          policy["authorize"](os.environ)
+          with open(".procedure-workflow/receipt.json", "x") as out, open(".procedure-workflow/error.json", "x") as err:
+              result = subprocess.run([
+                  sys.executable, "services/operator-agent/src/operator-router-aks/tools/procedure_release.py",
+                  "--source", os.environ["SOURCE"], "--organization", os.environ["ORGANIZATION"],
+                  "publish", "--release", ".procedure-workflow/approved.json",
+                  "--expected-generation", os.environ["EXPECTED_GENERATION"], "--github-oidc",
+              ], stdout=out, stderr=err)
+          if result.returncode:
+              raise SystemExit("Publication failed; inspect restricted runner diagnostics. Do not retry blindly.")
+          receipt = json.loads(Path(".procedure-workflow/receipt.json").read_text())
+          if receipt.get("committed") is not True:
+              raise SystemExit("No committed receipt; investigate before retrying.")
+          if receipt.get("notification_published") is False:
+              print("::warning::Release committed but notification failed; verify reconciliation, do not republish.")
+          print("Approved release committed.")
+      - name: Remove staged content and runner diagnostics
+        if: ${{ always() }}
+        run: |
+          from pathlib import Path
+          import shutil
+          path = Path(".procedure-workflow")
+          if path.is_dir() and not path.is_symlink():
+              shutil.rmtree(path)
