@@ -170,7 +170,47 @@ LOG_LEVEL=INFO
 
 The Foundry IQ settings are optional but required for the manuals POC. In Azure AI Foundry, create a project agent with file search, upload the manuals to its vector store, and set `FOUNDRY_PROJECT_ENDPOINT` plus `FOUNDRY_IQ_AGENT_NAME`. When enabled, Operator exposes `query_foundry_iq_manuals` to the Realtime model and uses it before answering manual, setup, maintenance, troubleshooting, error-code, or documented-spec questions.
 
-`MIRA_LOOKUP_FILLER` is spoken before longer tool lookups, such as Foundry IQ manual searches or telemetry queries. Set it to a short phrase like `Hold on.` or leave it empty to disable filler speech.
+`MIRA_LOOKUP_FILLER` acknowledges longer lookups while retrieval is already
+running. Lookups that complete within 250 ms skip filler, as do chat-send-only
+tool batches. Tool results are published after filler completes so it does not
+compete with answer generation. Cancellation or filler failure cancels and joins
+the lookup. Set a short phrase such as `Hold on.` or leave it empty to disable.
+
+### Optional direct-router capabilities
+
+These settings are disabled by default and require compatible server-side routes;
+they do not provision resources or modify deployment manifests.
+
+- `MIRA_PROCEDURE_RETRIEVAL_ENABLED=true` adds `query_operating_procedures` in
+  the legacy profile with `FOUNDRY_IQ_DIRECT_ENDPOINT`. It posts the unchanged
+  question and `retrieval_source=curated_procedures` to `/procedures/responses`.
+  Responses must contain an ID, answer, and matching retrieval source. Failure
+  never falls back to general/personal sources; oversized evidence is rejected
+  rather than truncating qualifications or citations. Reference evidence is not
+  live status, actual approval, or permission to perform field work.
+- `MIRA_PROFILE=iq-channel` isolates speakers and exposes only the read-only
+  `query_iq_channel` tool with directed replies. It requires `AZURE_CLIENT_ID`,
+  an explicit `AZURE_OPENAI_REALTIME_DEPLOYMENT`, and an authenticated HTTPS
+  `FOUNDRY_IQ_DIRECT_ENDPOINT` (HTTP loopback is permitted for tests).
+  `FOUNDRY_IQ_DIRECT_API_KEY` is a server-injected, 43–128-character URL-safe
+  service credential; never commit it. Hosted-agent settings, telemetry tools,
+  procedure retrieval, and chat-send tools are unavailable in this profile.
+- `MIRA_IQ_LINKING_ENABLED=true` allows private `/iq link` and `/iq unlink`
+  application commands in the IQ profile. The service must implement
+  `/pairing`, `/revoke`, and `/authorize` under the configured direct endpoint.
+  Requests bind the actual sender to the configured channel with `X-IQ-Channel`;
+  pairing challenges must use the same HTTPS origin and `/channel/link` path.
+- `MIRA_IQ_PERSONAL_ENABLED=true` additionally requires linking and private
+  inbound messages. Authorization is checked before each turn and again before
+  delivery, using the service's link revision. A revoked or replaced link
+  prevents delivery of old conversational content. The router receives the
+  actual sender, `mode=personal`, and `link_revision`, never a model-selected
+  identity. Consent and account-link enforcement remain server responsibilities.
+  Linking mode redacts application log attributes; logs are not exported by the
+  tracing pipeline.
+
+Enable the corresponding service contracts before opting in. None of these
+options activates tracing, and tracing does not activate them.
 
 The default wake words include Mira, Operator, and Dispatcher. Mira's existing
 ASR spellings (Meera, Myra, Mirah, and Meara) remain supported. An explicit
@@ -404,3 +444,11 @@ curl http://127.0.0.1:8080/metrics
 - The checked-in default build excludes native `opus` and `whisper` tags so CI/unit tests can run without native libraries. The Dockerfile builds the production native path.
 - If an Azure Realtime WebSocket fails during an active conversation, MIRA ends that conversation and requires the wake word again rather than pretending context was preserved.
 - The resampler abstraction is intentionally isolated. The default Go implementation is suitable for the proof of concept; replace it with a high-quality native SRC library if radio/audio quality requires it.
+
+## OpenTelemetry tracing
+
+Tracing is off unless an explicit OTLP HTTP/protobuf endpoint is configured.
+See [configuration, content exclusion, and offline validation](docs/tracing.md)
+for the bounded exporter, independent turn/connection correlation, and the
+explicitly invoked radio-silent `cmd/traceprobe` acceptance command. Export and
+collector failures do not affect readiness. No deployment is performed here.

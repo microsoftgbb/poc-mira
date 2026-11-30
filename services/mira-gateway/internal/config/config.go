@@ -8,10 +8,17 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/dcasati/mira/internal/foundryiq"
 )
 
 type Config struct {
-	WakeWord string
+	IQLinkingEnabled          bool
+	IQPersonalEnabled         bool
+	Profile                   string
+	ProcedureRetrievalEnabled bool
+	ManagedIdentityClientID   string
+	WakeWord                  string
 	// ConversationTimeout is how long mira waits after the last activity
 	// before auto-expiring an idle conversation. Default raised from 45s
 	// to 120s on 2026-08-17: a cold Foundry hosted-agent call
@@ -63,6 +70,7 @@ type Config struct {
 	FoundryIQAgentName      string
 	FoundryIQDirectEndpoint string
 	FoundryIQMaxOutputChars int
+	FoundryIQDirectAPIKey   string
 
 	HTTPListenAddr string
 	LogLevel       slog.Level
@@ -70,6 +78,11 @@ type Config struct {
 
 func Load() (Config, error) {
 	cfg := Config{
+		IQLinkingEnabled:              os.Getenv("MIRA_IQ_LINKING_ENABLED") == "true",
+		IQPersonalEnabled:             os.Getenv("MIRA_IQ_PERSONAL_ENABLED") == "true",
+		Profile:                       env("MIRA_PROFILE", "legacy"),
+		ProcedureRetrievalEnabled:     os.Getenv("MIRA_PROCEDURE_RETRIEVAL_ENABLED") == "true",
+		ManagedIdentityClientID:       os.Getenv("AZURE_CLIENT_ID"),
 		WakeWord:                      env("MIRA_WAKE_WORD", "MIRA,OPERATOR,DISPATCHER"),
 		ConversationTimeout:           durationEnv("MIRA_CONVERSATION_TIMEOUT", 120*time.Second),
 		WhisperModelPath:              os.Getenv("MIRA_WHISPER_MODEL_PATH"),
@@ -96,20 +109,58 @@ func Load() (Config, error) {
 		FoundryProjectEndpoint:        os.Getenv("FOUNDRY_PROJECT_ENDPOINT"),
 		FoundryIQAgentName:            env("FOUNDRY_IQ_AGENT_NAME", "operator-persona-agent"),
 		FoundryIQDirectEndpoint:       os.Getenv("FOUNDRY_IQ_DIRECT_ENDPOINT"),
+		FoundryIQDirectAPIKey:         os.Getenv("FOUNDRY_IQ_DIRECT_API_KEY"),
 		FoundryIQMaxOutputChars:       intEnv("FOUNDRY_IQ_MAX_OUTPUT_CHARS", 6000),
 		HTTPListenAddr:                env("HTTP_LISTEN_ADDR", ":8080"),
 		LogLevel:                      parseLogLevel(env("LOG_LEVEL", "INFO")),
+	}
+	if cfg.Profile == "iq-channel" {
+		cfg.AzureOpenAIRealtimeDeployment = os.Getenv("AZURE_OPENAI_REALTIME_DEPLOYMENT")
+		cfg.FoundryIQAgentName = ""
+	}
+	for _, name := range []string{"MIRA_IQ_LINKING_ENABLED", "MIRA_IQ_PERSONAL_ENABLED", "MIRA_PROCEDURE_RETRIEVAL_ENABLED"} {
+		if value := os.Getenv(name); value != "" && value != "true" && value != "false" {
+			return cfg, fmt.Errorf("%s must be true or false", name)
+		}
 	}
 	return cfg, cfg.Validate()
 }
 
 func (c Config) Validate() error {
 	var errs []error
+	if c.ProcedureRetrievalEnabled && (c.Profile == "iq-channel" || strings.TrimSpace(c.FoundryIQDirectEndpoint) == "") {
+		errs = append(errs, errors.New("MIRA_PROCEDURE_RETRIEVAL_ENABLED requires the direct operator router in legacy mode"))
+	}
+	if (c.IQLinkingEnabled || c.IQPersonalEnabled) && c.Profile != "iq-channel" {
+		errs = append(errs, errors.New("account linking is available only in the isolated IQ profile"))
+	}
+	if c.IQPersonalEnabled && !c.IQLinkingEnabled {
+		errs = append(errs, errors.New("personal access requires MIRA_IQ_LINKING_ENABLED"))
+	}
+	if c.IQLinkingEnabled && (strings.TrimSpace(c.ZelloChannel) == "" || strings.ContainsAny(c.ZelloChannel, "\r\n")) {
+		errs = append(errs, errors.New("account linking requires an explicit Zello channel"))
+	}
+	if c.Profile != "" && c.Profile != "legacy" && c.Profile != "iq-channel" {
+		errs = append(errs, errors.New("MIRA_PROFILE must be legacy or iq-channel"))
+	}
+	if c.Profile == "iq-channel" {
+		if strings.TrimSpace(c.ManagedIdentityClientID) == "" {
+			errs = append(errs, errors.New("AZURE_CLIENT_ID is required for the IQ channel realtime managed identity"))
+		}
+		if c.TelemetryEnabled() || c.FoundryProjectEndpoint != "" {
+			errs = append(errs, errors.New("iq-channel forbids telemetry and hosted operator-agent settings"))
+		}
+		errs = append(errs, (foundryiq.Config{
+			DirectEndpoint:    c.FoundryIQDirectEndpoint,
+			DirectAPIKey:      c.FoundryIQDirectAPIKey,
+			RequireDirectAuth: true,
+		}).Validate())
+	}
 	if c.AudioFile != "" {
 		if strings.TrimSpace(c.WhisperModelPath) == "" {
 			return errors.New("MIRA_WHISPER_MODEL_PATH is required")
 		}
-		return nil
+		return errors.Join(errs...)
 	}
 	required := map[string]string{
 		"MIRA_WHISPER_MODEL_PATH":          c.WhisperModelPath,
@@ -242,4 +293,21 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func PrivateLogAttribute(groups []string, attr slog.Attr) slog.Attr {
+	if len(groups) == 0 && (attr.Key == slog.MessageKey || attr.Key == slog.LevelKey || attr.Key == slog.TimeKey) {
+		return attr
+	}
+	if attr.Value.Kind() == slog.KindString || attr.Value.Kind() == slog.KindAny {
+		attr.Value = slog.StringValue("[redacted]")
+		return attr
+	}
+	switch attr.Key {
+	case "query", "transcript", "error", "speaker", "phrase", "arguments", "output",
+		"text", "body", "answer", "code", "access_token", "refresh_token",
+		"accessToken", "refreshToken", "authorization", "cookie":
+		attr.Value = slog.StringValue("[redacted]")
+	}
+	return attr
 }
