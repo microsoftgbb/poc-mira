@@ -1,0 +1,7 @@
+-r requirements-distribution.txt
+
+# unittest is in the Python 3.12 standard library. These support the existing
+# Shifts regression suite without installing the alpha Foundry host SDK.
+httpx==0.28.1
+msal==1.33.0
+tzdata==2026.2

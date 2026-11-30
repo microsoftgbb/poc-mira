@@ -1,0 +1,6 @@
+# Compatible with azure-ai-agentserver-core 2.1.0 (requires OTel SDK >=1.43).
+# The trace-context middleware layout is an inspected, version-specific interface.
+azure-ai-agentserver-core==2.1.0
+opentelemetry-api==1.43.0
+opentelemetry-sdk==1.43.0
+opentelemetry-exporter-otlp-proto-http==1.43.0
