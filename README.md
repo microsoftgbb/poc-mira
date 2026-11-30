@@ -1,7 +1,10 @@
 # Mira
 
-**AI copilot for frontline radio operations.** Mira accepts operational
-questions over push-to-talk radio and returns concise, grounded spoken answers.
+**Operational intelligence. Situational awareness. Over radio.**
+
+Mira connects push-to-talk conversations to reviewed procedures, live operational
+data, and workplace knowledge—so teams can understand the situation without
+leaving the radio.
 
 <img src="https://raw.githubusercontent.com/dcasati/mira/main/docs/diagrams/github-gifs/MiraOverviewFlow.gif" alt="Animated MIRA architecture overview: radio interaction, grounded answers, and governed content">
 
