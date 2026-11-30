@@ -13,6 +13,24 @@ import (
 
 type fakeDetector struct{ result wakeword.Result }
 
+func TestIsolatedProfileResetsSessionOnSpeakerChange(t *testing.T) {
+	azure := &fakeAzureFactory{}
+	manager := testManager(fakeDetector{}, azure, &fakeTX{})
+	manager.IsolateSpeakers = true
+	first, err := manager.ensureSession(context.Background(), "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := manager.ensureSession(context.Background(), "alice")
+	if err != nil || again != first {
+		t.Fatal("same-speaker session lost")
+	}
+	next, err := manager.ensureSession(context.Background(), "bob")
+	if err != nil || next == first || !first.(*fakeSession).closed || azure.sessions != 2 {
+		t.Fatal("speakers shared a realtime session")
+	}
+}
+
 func (d fakeDetector) Detect(context.Context, []int16, int) (wakeword.Result, error) {
 	return d.result, nil
 }

@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/dcasati/mira/internal/audio"
 	miraazure "github.com/dcasati/mira/internal/azure"
@@ -18,6 +19,7 @@ import (
 	"github.com/dcasati/mira/internal/health"
 	"github.com/dcasati/mira/internal/metrics"
 	"github.com/dcasati/mira/internal/telemetry"
+	"github.com/dcasati/mira/internal/tracing"
 	"github.com/dcasati/mira/internal/wakeword"
 	"github.com/dcasati/mira/internal/zello"
 )
@@ -36,12 +38,22 @@ func main() {
 	defer stop()
 
 	cfg, err := config.Load()
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}))
+	logOptions := &slog.HandlerOptions{Level: cfg.LogLevel}
+	if cfg.IQLinkingEnabled {
+		logOptions.ReplaceAttr = config.PrivateLogAttribute
+	}
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, logOptions))
 	if err != nil {
 		logger.Error("config.invalid", "error", err)
 		os.Exit(2)
 	}
 	slog.SetDefault(logger)
+	shutdownTracing, err := tracing.Setup(ctx, logger)
+	if err != nil {
+		logger.Error("tracing.config_invalid", "error", err)
+		os.Exit(2)
+	}
+	defer shutdownTracing()
 
 	resampler := audio.LinearResampler{}
 	detector, err := wakeword.NewWhisperDetector(cfg.WhisperModelPath, cfg.WakeWord)
@@ -62,13 +74,15 @@ func main() {
 
 	m := &metrics.Metrics{}
 	zelloClient := zello.NewClient(zello.Config{
-		Endpoint:     cfg.ZelloEndpoint,
-		Username:     cfg.ZelloUsername,
-		Password:     cfg.ZelloPassword,
-		Channel:      cfg.ZelloChannel,
-		AuthToken:    cfg.ZelloAuthToken,
-		MaxRXSeconds: cfg.MaxRXSeconds,
-		MaxTXSeconds: cfg.MaxTXSeconds,
+		Endpoint:        cfg.ZelloEndpoint,
+		Username:        cfg.ZelloUsername,
+		Password:        cfg.ZelloPassword,
+		Channel:         cfg.ZelloChannel,
+		AuthToken:       cfg.ZelloAuthToken,
+		MaxRXSeconds:    cfg.MaxRXSeconds,
+		MaxTXSeconds:    cfg.MaxTXSeconds,
+		DirectedReplies: cfg.Profile == "iq-channel",
+		PrivateInbound:  cfg.IQPersonalEnabled,
 	}, zello.NewOpusFactory(), resampler, logger, m)
 	var telemetryTools *telemetry.ToolRunner
 	if cfg.TelemetryEnabled() {
@@ -95,38 +109,61 @@ func main() {
 		logger.Info("telemetry.enabled", "endpoint", cfg.FabricKQLEndpoint, "database", cfg.FabricKQLDatabase, "table", cfg.FabricKQLTable)
 	}
 	var foundryIQTools *foundryiq.ToolRunner
+	var channelClient *foundryiq.Client
 	if cfg.FoundryIQEnabled() {
-		cred, err := azidentity.NewDefaultAzureCredential(nil)
-		if err != nil {
-			logger.Error("foundry_iq.credential_failed", "error", err)
-			os.Exit(1)
+		var cred azcore.TokenCredential
+		if cfg.FoundryIQDirectEndpoint == "" {
+			var err error
+			cred, err = azidentity.NewDefaultAzureCredential(nil)
+			if err != nil {
+				logger.Error("foundry_iq.credential_failed", "error", err)
+				os.Exit(1)
+			}
 		}
 		foundryIQClient, err := foundryiq.NewClient(foundryiq.Config{
-			ProjectEndpoint: cfg.FoundryProjectEndpoint,
-			AgentName:       cfg.FoundryIQAgentName,
-			DirectEndpoint:  cfg.FoundryIQDirectEndpoint,
-			MaxOutputChars:  cfg.FoundryIQMaxOutputChars,
+			ProjectEndpoint:           cfg.FoundryProjectEndpoint,
+			AgentName:                 cfg.FoundryIQAgentName,
+			DirectEndpoint:            cfg.FoundryIQDirectEndpoint,
+			MaxOutputChars:            cfg.FoundryIQMaxOutputChars,
+			DirectAPIKey:              cfg.FoundryIQDirectAPIKey,
+			RequireDirectAuth:         cfg.Profile == "iq-channel",
+			LinkingEnabled:            cfg.IQLinkingEnabled,
+			PersonalEnabled:           cfg.IQPersonalEnabled,
+			SourceChannel:             cfg.ZelloChannel,
+			ProcedureRetrievalEnabled: cfg.ProcedureRetrievalEnabled,
 		}, cred)
 		if err != nil {
 			logger.Error("foundry_iq.config_failed", "error", err)
 			os.Exit(2)
 		}
 		foundryIQTools = foundryiq.NewToolRunner(foundryIQClient)
-		logger.Info("foundry_iq.enabled", "project_endpoint", cfg.FoundryProjectEndpoint, "agent", cfg.FoundryIQAgentName)
+		if cfg.Profile == "iq-channel" {
+			channelClient = foundryIQClient
+			foundryIQTools = foundryiq.NewChannelToolRunner(foundryIQClient)
+		}
+		logger.Info("foundry_iq.enabled", "project_endpoint", cfg.FoundryProjectEndpoint, "agent", cfg.FoundryIQAgentName, "profile", cfg.Profile)
 	}
 	azureFactory, err := miraazure.NewFactory(miraazure.Config{
-		Endpoint:      cfg.AzureOpenAIEndpoint,
-		Deployment:    cfg.AzureOpenAIRealtimeDeployment,
-		Voice:         cfg.AzureVoice,
-		LookupFiller:  cfg.LookupFiller,
-		TelemetryTool: telemetryTools,
-		FoundryIQTool: foundryIQTools,
+		Endpoint:                cfg.AzureOpenAIEndpoint,
+		Deployment:              cfg.AzureOpenAIRealtimeDeployment,
+		Voice:                   cfg.AzureVoice,
+		LookupFiller:            cfg.LookupFiller,
+		TelemetryTool:           telemetryTools,
+		FoundryIQTool:           foundryIQTools,
+		IQChannel:               cfg.Profile == "iq-channel",
+		PersonalChannel:         cfg.IQPersonalEnabled,
+		ManagedIdentityClientID: cfg.ManagedIdentityClientID,
 	}, resampler, logger)
 	if err != nil {
 		logger.Error("azure.credential_failed", "error", err)
 		os.Exit(1)
 	}
-	manager := conversation.NewManager(cfg.ConversationTimeout, cfg.ZelloUsername, cfg.WakeWord, detector, resampler, azureFactory, zelloClient, logger, m)
+	var transmitter conversation.Transmitter = zelloClient
+	if cfg.IQPersonalEnabled {
+		transmitter = foundryiq.GuardedTransmitter{Client: channelClient, Next: zelloClient}
+	}
+	manager := conversation.NewManager(cfg.ConversationTimeout, cfg.ZelloUsername, cfg.WakeWord, detector, resampler, azureFactory, transmitter, logger, m)
+	manager.IsolateSpeakers = cfg.Profile == "iq-channel"
 	healthServer := health.New(cfg.HTTPListenAddr, readiness{zello: zelloClient, detector: detector}, m.Handler(), logger)
 
 	errCh := make(chan error, 4)
@@ -134,18 +171,55 @@ func main() {
 	go func() { errCh <- zelloClient.Run(ctx) }()
 	go manager.RunExpiryLoop(ctx)
 	go func() {
+		lastRevision := ""
+		authorize := func(speaker string) (context.Context, error) {
+			if !cfg.IQPersonalEnabled {
+				return ctx, nil
+			}
+			turn, revision, err := channelClient.AuthorizeSpeaker(ctx, speaker)
+			if err != nil {
+				manager.End(ctx, "personal_authorization_failed")
+				_ = zelloClient.TransmitText(conversation.WithSpeaker(ctx, speaker),
+					"Private account authorization failed. Send /iq link privately to this bot or open IQ account linking. No private answer was delivered.")
+				return ctx, err
+			}
+			if revision != lastRevision {
+				manager.End(ctx, "account_link_changed")
+				lastRevision = revision
+			}
+			return turn, nil
+		}
 		for {
 			select {
 			case <-ctx.Done():
 				errCh <- nil
 				return
 			case t := <-zelloClient.Transmissions():
-				if err := manager.HandleTransmission(ctx, t); err != nil && !errors.Is(err, context.Canceled) {
+				turn, err := authorize(t.Speaker)
+				if err != nil {
+					continue
+				}
+				if err := manager.HandleTransmission(turn, t); err != nil && !errors.Is(err, context.Canceled) {
 					m.ErrorsTotal.Add(1)
 					logger.Error("conversation.handle_failed", "error", err, "speaker", t.Speaker)
 				}
 			case text := <-zelloClient.TextMessages():
-				if err := manager.HandleTextMessage(ctx, text); err != nil && !errors.Is(err, context.Canceled) {
+				if channelClient != nil && cfg.IQLinkingEnabled {
+					handled, err := channelClient.HandleLinkCommand(ctx, text, cfg.ZelloUsername, zelloClient)
+					if handled {
+						manager.End(ctx, "account_link_command")
+						if err != nil && text.Private {
+							_ = zelloClient.TransmitText(conversation.WithSpeaker(ctx, text.Speaker),
+								"Account linking did not complete. Request a fresh private code or use the IQ account-linking page.")
+						}
+						continue
+					}
+				}
+				turn, err := authorize(text.Speaker)
+				if err != nil {
+					continue
+				}
+				if err := manager.HandleTextMessage(turn, text); err != nil && !errors.Is(err, context.Canceled) {
 					m.ErrorsTotal.Add(1)
 					logger.Error("conversation.text_handle_failed", "error", err, "speaker", text.Speaker)
 				}
@@ -157,6 +231,7 @@ func main() {
 	err = <-errCh
 	stop()
 	manager.End(context.Background(), "shutdown")
+	shutdownTracing()
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.Canceled) {
 		logger.Error("service.stopped", "error", err)
 		os.Exit(1)

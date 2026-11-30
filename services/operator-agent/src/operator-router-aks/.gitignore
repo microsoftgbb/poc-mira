@@ -1,0 +1,14 @@
+.procedure-redis-demo-*/
+__pycache__/
+*.py[cod]
+.venv*/
+.scratch-*/
+.env
+.env.*
+!.env.example
+*.env
+.DS_Store
+tests/.scratch-*/
+releases/
+corpus/
+curation/

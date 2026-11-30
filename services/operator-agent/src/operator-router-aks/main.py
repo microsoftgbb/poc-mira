@@ -2,11 +2,14 @@
 #
 # Operator voice router -- AKS self-hosted variant.
 #
-# Identical routing logic to ../operator-router/main.py (the Foundry
+# General routing follows ../operator-router/main.py (the Foundry
 # hosted-agent variant): reads the caller's question, decides which of the
 # two Waypoint specialist agents (assurance-orchestrator,
 # collaboration-evidence-expert) actually owns it, calls that agent's own
 # Foundry Responses API endpoint, and relays the answer back.
+# The default-off curated procedure middleware can answer reviewed standalone
+# procedure questions with local source excerpts before entering that route.
+# See docs/PROCEDURE_RETRIEVAL.md for source authority and activation boundaries.
 #
 # Why this variant exists: live testing (2026-09-01) measured 74-82s for
 # EVERY call to the Foundry-hosted operator-router, including calls within
@@ -50,7 +53,14 @@ from azure.core.credentials import TokenCredential
 from azure.identity import DefaultAzureCredential
 from dotenv import load_dotenv
 
-from shifts_client import ShiftsUnavailable, get_shift_schedule
+from model_gateway import ModelGatewayConfig, responses_gateway_client
+from procedure_http import install_procedure_retrieval
+from procedure_retrieval import ProcedureConfig
+from router_tracing import (
+    RouterTracing, TracingConfig, install_router_tracing, traced_project_client,
+    traced_tool, tool_unavailable,
+)
+from shifts_client import DEFAULT_TEAM_NAME, SCHEDULING_GROUP_NAME, ShiftsUnavailable, get_shift_schedule
 from workiq_client import WorkIQUnavailable, ask_workiq
 
 load_dotenv()
@@ -76,12 +86,12 @@ Use for questions asking to find or gather NEW evidence from email, Teams, or Sh
 Use for general workplace questions that are not specific to invoice assurance -- who manages/reports to whom, meetings and calendar, general email or Teams lookups, org-chart or people questions, or anything else about Microsoft 365 workplace context. IMPORTANT: this tool answers using ONE FIXED, PRE-AUTHORIZED PERSON'S OWN mailbox/Teams/calendar/files -- not the caller's own data, and not anyone else's. Only use it for questions that fixed identity's own data could plausibly answer (e.g. org/people lookups, or that person's own meetings/email) -- do not use it as a substitute for ask_assurance_orchestrator or ask_collaboration_evidence_expert.
 
 4. get_shift_schedule
-Use ONLY for questions about who is working/on shift/on the schedule for the Manufacturing and Supply team, for a given day. Pass the date as YYYY-MM-DD if the caller names a specific day, otherwise omit it (defaults to today). Do not use ask_workiq for shift-schedule questions -- Work IQ cannot see Teams Shifts data.
+Use for who is on-call, on duty, working, or on shift in the configured Teams schedule. For "right now", "currently", or "who is on-call" without a date, set active_now=true and omit date. For a whole day, set active_now=false and pass today, tomorrow, yesterday, or YYYY-MM-DD. Do not use ask_workiq for shift-schedule questions -- this tool reads the published Teams Shifts roster directly. Keep the returned team/group and time scope; do not present missing coverage in this source as proof nobody is on-call elsewhere. Never present unpublished drafts as confirmed coverage.
 
 Routing rules:
 - If a question could fit either ask_assurance_orchestrator or ask_collaboration_evidence_expert, prefer ask_assurance_orchestrator first (it already has visibility into evidence collected by the other agent) unless the caller is explicitly asking you to go find something new in email/Teams/SharePoint.
 - Use ask_workiq only for general workplace/people/calendar questions clearly outside invoice assurance and outside shift scheduling.
-- Use get_shift_schedule specifically and only for "who is on shift/working today/tomorrow/on [day]" questions.
+- Use get_shift_schedule for on-call, on-duty and shift coverage for the configured team. Never infer availability from calendars or documents instead.
 - Call exactly one tool per question unless the caller's question genuinely spans multiple domains -- in that case call each relevant tool and combine the answers.
 - Never say the internal tool/agent names out loud.
 - If a tool call fails or returns an error, say so plainly (e.g. "That lookup didn't come back cleanly, try again") rather than inventing an answer.
@@ -99,8 +109,8 @@ Answer format -- this is a radio channel, not a report. Your text is spoken alou
 - If a tool call fails or returns an error, SPOKEN should say so plainly (e.g. "That lookup didn't come back cleanly, try again") and DETAIL can just repeat that.
 """
 
-WORKIQ_APP_ID = "92fea0ec-dffb-41f2-9d05-f0980142edbd"  # operator-router-workiq-client
-WORKIQ_TENANT_ID = "95287129-9bbb-4084-8485-dc845ae7d143"  # Caldova
+WORKIQ_APP_ID = os.getenv("WORKIQ_APP_ID", "")
+WORKIQ_TENANT_ID = os.getenv("WORKIQ_TENANT_ID", "")
 WORKIQ_CACHE_PATH = os.getenv("WORKIQ_CACHE_PATH", "/workiq/cache.bin")
 
 
@@ -111,7 +121,7 @@ def _workload_identity_credential() -> TokenCredential:
     injects into this pod (see k8s/serviceaccount.yaml + the
     azure.workload.identity/use: "true" pod label). No Foundry-managed
     identity involved here -- this container is its own principal
-    (id-operator-router-caldova), unlike the Foundry-hosted variant where
+    configured by the deployment, unlike the Foundry-hosted variant where
     Foundry hosting provisions/assigns the identity per version."""
     return DefaultAzureCredential()
 
@@ -161,7 +171,7 @@ def _call_downstream_agent(
     return answer or f"{agent_name} returned no answer text."
 
 
-def _build_router_tools(project_endpoint: str, credential: TokenCredential):
+def _build_router_tools(project_endpoint: str, credential: TokenCredential, telemetry=None):
     @tool(
         name="ask_assurance_orchestrator",
         description=(
@@ -171,6 +181,7 @@ def _build_router_tools(project_endpoint: str, credential: TokenCredential):
         ),
         approval_mode="never_require",
     )
+    @traced_tool(telemetry, "ask_assurance_orchestrator")
     def ask_assurance_orchestrator(
         question: Annotated[str, "The caller's question, passed through as-is."],
     ) -> str:
@@ -185,6 +196,7 @@ def _build_router_tools(project_endpoint: str, credential: TokenCredential):
         ),
         approval_mode="never_require",
     )
+    @traced_tool(telemetry, "ask_collaboration_evidence_expert")
     def ask_collaboration_evidence_expert(
         question: Annotated[str, "The caller's question, passed through as-is."],
     ) -> str:
@@ -200,32 +212,47 @@ def _build_router_tools(project_endpoint: str, credential: TokenCredential):
         ),
         approval_mode="never_require",
     )
+    @traced_tool(telemetry, "ask_workiq")
     def ask_workiq_tool(
         question: Annotated[str, "The caller's question, passed through as-is."],
     ) -> str:
         try:
+            if not WORKIQ_APP_ID or not WORKIQ_TENANT_ID:
+                raise WorkIQUnavailable("Configure the authorized Work IQ application and tenant.")
             return ask_workiq(question, WORKIQ_APP_ID, WORKIQ_TENANT_ID, WORKIQ_CACHE_PATH)
         except WorkIQUnavailable as exc:
+            tool_unavailable(telemetry)
             logger.warning("operator_router.workiq_unavailable error=%s", exc)
             return f"Work IQ is not available right now: {exc}"
 
     @tool(
         name="get_shift_schedule",
         description=(
-            "Look up who is on shift/working today (or a specific date) on the "
-            "Manufacturing and Supply team's Teams Shifts schedule."
+            f"Read published on-call/on-duty coverage for {DEFAULT_TEAM_NAME}"
+            f"{' / ' + SCHEDULING_GROUP_NAME if SCHEDULING_GROUP_NAME else ''}. "
+            "Supports active-now coverage (including overnight shifts) or a full local date."
         ),
         approval_mode="never_require",
     )
+    @traced_tool(telemetry, "get_shift_schedule")
     def get_shift_schedule_tool(
         date: Annotated[
             Optional[str],
-            "Date to check as YYYY-MM-DD, or omit/leave blank for today.",
+            "YYYY-MM-DD, today, tomorrow, or yesterday. Omit for active_now.",
         ] = None,
+        active_now: Annotated[
+            bool, "True for on-call now; false for all shifts overlapping the requested day.",
+        ] = True,
     ) -> str:
         try:
-            return get_shift_schedule(date, WORKIQ_APP_ID, WORKIQ_TENANT_ID, WORKIQ_CACHE_PATH)
+            if not WORKIQ_APP_ID or not WORKIQ_TENANT_ID:
+                raise ShiftsUnavailable("Configure the authorized Graph application and tenant.")
+            return get_shift_schedule(
+                date, WORKIQ_APP_ID, WORKIQ_TENANT_ID, WORKIQ_CACHE_PATH,
+                active_now=active_now,
+            )
         except ShiftsUnavailable as exc:
+            tool_unavailable(telemetry)
             logger.warning("operator_router.shifts_unavailable error=%s", exc)
             return f"The shift schedule isn't available right now: {exc}"
 
@@ -238,6 +265,8 @@ def _build_router_tools(project_endpoint: str, credential: TokenCredential):
 
 
 def main():
+    tracing_config = TracingConfig.from_environment()
+    procedure_config = ProcedureConfig.from_environment()
     model_name = os.getenv("AZURE_AI_MODEL_DEPLOYMENT_NAME") or os.getenv("FOUNDRY_MODEL_NAME")
     if not model_name:
         raise RuntimeError(
@@ -246,13 +275,38 @@ def main():
         )
 
     project_endpoint = os.environ["FOUNDRY_PROJECT_ENDPOINT"]
+    model_gateway = ModelGatewayConfig.from_environment(project_endpoint)
+    # The hosting SDK otherwise enables sensitive GenAI capture by default.
+    from agent_framework.observability import disable_instrumentation
+    disable_instrumentation()
+    telemetry = RouterTracing(tracing_config) if tracing_config is not None else None
+    try:
+        _serve(project_endpoint, model_name, model_gateway, procedure_config, telemetry)
+    finally:
+        if telemetry is not None:
+            telemetry.shutdown()
+
+
+def _serve(project_endpoint, model_name, model_gateway, procedure_config, telemetry):
     credential = _workload_identity_credential()
 
-    client = FoundryChatClient(
-        project_endpoint=project_endpoint,
-        model=model_name,
-        credential=credential,
-    )
+    if model_gateway is not None and model_gateway.base_url is not None:
+        client = responses_gateway_client(model_gateway, model_name, telemetry)
+    else:
+        model_client_options: dict[str, object] = {}
+        if model_gateway is not None:
+            model_client_options["default_headers"] = {"api-key": model_gateway.api_key}
+        if telemetry is not None:
+            model_client_options["project_client"] = traced_project_client(
+                model_gateway.project_endpoint if model_gateway else project_endpoint,
+                credential, telemetry,
+            )
+        client = FoundryChatClient(
+            project_endpoint=model_gateway.project_endpoint if model_gateway else project_endpoint,
+            model=model_name,
+            credential=credential,
+            **model_client_options,
+        )
 
     default_options: dict = {"store": False}
     if model_name.startswith("gpt-5"):
@@ -270,11 +324,15 @@ def main():
     agent = Agent(
         client=client,
         instructions=ROUTER_INSTRUCTIONS,
-        tools=_build_router_tools(project_endpoint, credential),
+        tools=_build_router_tools(project_endpoint, credential, telemetry),
         default_options=default_options,
     )
 
-    server = ResponsesHostServer(agent, store=InMemoryResponseProvider())
+    server = ResponsesHostServer(
+        agent, store=InMemoryResponseProvider(), configure_observability=None,
+    )
+    install_procedure_retrieval(server, procedure_config, telemetry=telemetry)
+    install_router_tracing(server, telemetry)
     server.run()
 
 

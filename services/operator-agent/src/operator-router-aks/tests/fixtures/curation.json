@@ -1,0 +1,174 @@
+{
+  "format_version": 1,
+  "source_namespace": "synthetic-tests/procedures",
+  "organization_namespace": "synthetic-training-organization",
+  "organization_name": "Synthetic Training Organization",
+  "authority": "curated-planning-training-reference",
+  "documents": [
+    "policies/materials-and-critical-spares-policy.md",
+    "procedures/material-request-and-replenishment.md",
+    "procedures/meter-exception-and-billing-correction.md",
+    "procedures/outage-response.md",
+    "procedures/switching-and-work-protection.md",
+    "procedures/work-order-intake-and-readiness.md"
+  ],
+  "topics": [
+    {
+      "id": "work-readiness",
+      "questions": [
+        "What must be confirmed before a work order becomes READY?",
+        "What needs to be checked before a work order can be ready?",
+        "What are the requirements for marking a work order READY?",
+        "When can a work order move to READY?",
+        "What does READY mean for a work order?"
+      ],
+      "search": "READY required skill material permit approved external workforce readiness",
+      "sections": {
+        "procedures/work-order-intake-and-readiness.md": [
+          "3. Words used here",
+          "7. State path and allowed moves",
+          "10. Scheduling boundary"
+        ]
+      }
+    },
+    {
+      "id": "approved-versus-ready",
+      "questions": [
+        "What is the difference between APPROVED and READY?",
+        "Does APPROVED mean a work order is READY?",
+        "How is an approved work order different from a ready work order?",
+        "Can work be approved but not ready?"
+      ],
+      "search": "Approved READY scope authority material permit constraints approval scheduling",
+      "sections": {
+        "procedures/work-order-intake-and-readiness.md": [
+          "3. Words used here",
+          "4. What approved actually requires"
+        ]
+      }
+    },
+    {
+      "id": "partial-material",
+      "questions": [
+        "A job has an approved permit but only half the materials reserved. Can it be READY?",
+        "Can a work order be READY with an approved permit but a partial material reservation?",
+        "Is an approved permit enough for READY if some materials are missing?",
+        "Can a job be ready when only part of its material is reserved?"
+      ],
+      "search": "Partial reservation only WAITING_MATERIAL split work approved sufficient quantity permit",
+      "sections": {
+        "procedures/material-request-and-replenishment.md": ["7. Reservation result"],
+        "procedures/work-order-intake-and-readiness.md": ["7. State path and allowed moves"]
+      }
+    },
+    {
+      "id": "on-order-stock",
+      "questions": [
+        "Can on-order material be counted as available stock?",
+        "Does material on order count as available?",
+        "Can we promise on-order stock to new work?",
+        "When does ordered material become available stock?"
+      ],
+      "search": "on-order available stock received inspected reserved promise",
+      "sections": {
+        "procedures/material-request-and-replenishment.md": ["6. Stock position definitions"]
+      }
+    },
+    {
+      "id": "critical-spare-authority",
+      "questions": [
+        "Who must approve use of critical spares?",
+        "What approval is required to use a critical spare?",
+        "Who can authorize releasing a critical spare?",
+        "Who approves consuming the last available spare?"
+      ],
+      "search": "critical spare release emergency planned work consume last minimum approver",
+      "sections": {
+        "policies/materials-and-critical-spares-policy.md": [
+          "7. Critical spares",
+          "11. Exceptions"
+        ]
+      }
+    },
+    {
+      "id": "substitute-authority",
+      "questions": [
+        "What approval is needed for a substitute part?",
+        "Who approves a non-standard material substitution?",
+        "Can a substitute part be reserved without technical approval?",
+        "What sign-off is required for a nonstandard substitute?"
+      ],
+      "search": "non-standard substitute asset owner engineering delegate approval exception",
+      "sections": {
+        "policies/materials-and-critical-spares-policy.md": [
+          "7. Critical spares",
+          "11. Exceptions"
+        ]
+      }
+    },
+    {
+      "id": "permit-request",
+      "questions": [
+        "What information belongs in a switching permit request?",
+        "What details are required when requesting a switching permit?",
+        "What do we need before requesting a switching permit?",
+        "What must a switching permit request include?"
+      ],
+      "search": "request device names numbers section customers crew window work order",
+      "sections": {
+        "procedures/switching-and-work-protection.md": [
+          "4. What you need before requesting",
+          "7. Approval checks"
+        ]
+      }
+    },
+    {
+      "id": "device-mismatch",
+      "questions": [
+        "What is required if device identity differs from the permit?",
+        "What should happen if the device identity does not match the permit?",
+        "What does the procedure say about a device identity mismatch?",
+        "What if the device number differs from the switching request?"
+      ],
+      "search": "device identity uncertain stop match request immediately coordinator supervisor",
+      "sections": {
+        "procedures/switching-and-work-protection.md": [
+          "4. What you need before requesting",
+          "10. Stop and escalate"
+        ]
+      }
+    },
+    {
+      "id": "outage-start",
+      "questions": [
+        "Which outage start time should be recorded?",
+        "Should an outage start at interruption or notification time?",
+        "What time should be used as the outage start?",
+        "What if the interruption start time is uncertain?"
+      ],
+      "search": "interruption time earliest defensible source notification",
+      "sections": {
+        "procedures/outage-response.md": [
+          "1. When to run this procedure",
+          "4. What you need before you triage"
+        ]
+      }
+    },
+    {
+      "id": "estimated-read",
+      "questions": [
+        "Does an estimated meter read mean the bill is wrong?",
+        "Is an estimated read automatically a billing error?",
+        "Does an estimated bill always need an adjustment?",
+        "Can an estimated meter bill still be correct?"
+      ],
+      "search": "estimated read not automatically error bill wrong verified adjustment",
+      "sections": {
+        "procedures/meter-exception-and-billing-correction.md": [
+          "4. Why an estimated read happens",
+          "9. Adjustment decision"
+        ]
+      }
+    }
+  ]
+}

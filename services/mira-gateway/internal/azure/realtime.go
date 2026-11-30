@@ -20,7 +20,10 @@ import (
 	"github.com/dcasati/mira/internal/conversation"
 	"github.com/dcasati/mira/internal/foundryiq"
 	"github.com/dcasati/mira/internal/telemetry"
+	"github.com/dcasati/mira/internal/tracing"
 	"github.com/gorilla/websocket"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const SystemPrompt = `You are Operator, the Mobile Intelligence Radio Assistant.
@@ -78,15 +81,18 @@ If the worker explicitly asks you to send, post, or put instructions in Zello ch
 const minInputAudioSamples = audio.AzureSampleRate / 10 // Azure Realtime requires at least 100 ms before commit.
 
 type RealtimeSession struct {
-	id        string
-	conn      *websocket.Conn
-	events    chan realtimeEvent
-	resampler audio.Resampler
-	filler    string
-	telemetry *telemetry.ToolRunner
-	foundryIQ *foundryiq.ToolRunner
-	logger    *slog.Logger
-	mu        sync.Mutex
+	connectionTrace trace.SpanContext
+	id              string
+	conn            *websocket.Conn
+	events          chan realtimeEvent
+	resampler       audio.Resampler
+	filler          string
+	telemetry       *telemetry.ToolRunner
+	foundryIQ       *foundryiq.ToolRunner
+	iqChannel       bool
+	personalChannel bool
+	logger          *slog.Logger
+	mu              sync.Mutex
 }
 
 type realtimeEvent struct {
@@ -121,7 +127,24 @@ type responseDone struct {
 	} `json:"output"`
 }
 
-func newRealtimeSession(ctx context.Context, cfg Config, cred azcore.TokenCredential, resampler audio.Resampler, logger *slog.Logger) (*RealtimeSession, error) {
+func recordResponseCompletion(span trace.Span, response json.RawMessage) {
+	span.AddEvent("realtime.response.completed")
+	var result struct {
+		Status string `json:"status"`
+	}
+	if json.Unmarshal(response, &result) == nil {
+		switch result.Status {
+		case "failed", "cancelled", "incomplete":
+			span.SetStatus(codes.Error, "response not completed")
+		}
+	}
+}
+
+func newRealtimeSession(ctx context.Context, cfg Config, cred azcore.TokenCredential, resampler audio.Resampler, logger *slog.Logger) (session *RealtimeSession, resultErr error) {
+	// The finite connection setup has its own trace. Every later radio turn links
+	// to this context rather than parenting all turns to an unbounded span.
+	ctx, span := tracing.Start(ctx, "realtime.connect", trace.WithNewRoot(), trace.WithSpanKind(trace.SpanKindClient))
+	defer func() { tracing.Finish(span, resultErr) }()
 	logger.Info("azure.connecting", "deployment", cfg.Deployment)
 	token, err := cred.GetToken(ctx, policy.TokenRequestOptions{Scopes: []string{TokenScope}})
 	if err != nil {
@@ -133,18 +156,24 @@ func newRealtimeSession(ctx context.Context, cfg Config, cred azcore.TokenCreden
 	}
 	headers := http.Header{}
 	headers.Set("Authorization", "Bearer "+token.Token)
+	tracing.Inject(ctx, headers)
 	conn, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, headers)
 	if err != nil {
 		return nil, err
 	}
+	stopSetupCancellation := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopSetupCancellation()
 	s := &RealtimeSession{
-		conn:      conn,
-		events:    make(chan realtimeEvent, 128),
-		resampler: resampler,
-		filler:    cfg.LookupFiller,
-		telemetry: cfg.TelemetryTool,
-		foundryIQ: cfg.FoundryIQTool,
-		logger:    logger,
+		connectionTrace: span.SpanContext(),
+		conn:            conn,
+		events:          make(chan realtimeEvent, 128),
+		resampler:       resampler,
+		filler:          cfg.LookupFiller,
+		telemetry:       cfg.TelemetryTool,
+		foundryIQ:       cfg.FoundryIQTool,
+		iqChannel:       cfg.IQChannel,
+		personalChannel: cfg.PersonalChannel,
+		logger:          logger,
 	}
 	go s.readLoop()
 	if err := s.waitCreatedAndConfigure(ctx, cfg.Voice); err != nil {
@@ -177,7 +206,11 @@ func realtimeURL(endpoint, deployment string) (string, error) {
 
 func (s *RealtimeSession) ID() string { return s.id }
 
-func (s *RealtimeSession) AskAudio(ctx context.Context, pcm []int16, sampleRate int, interims conversation.ToolInterims) ([]int16, int, error) {
+func (s *RealtimeSession) ConnectionSpanContext() trace.SpanContext { return s.connectionTrace }
+
+func (s *RealtimeSession) AskAudio(ctx context.Context, pcm []int16, sampleRate int, interims conversation.ToolInterims) (result []int16, rate int, resultErr error) {
+	ctx, span := tracing.Start(ctx, "realtime.audio")
+	defer func() { tracing.Finish(span, resultErr) }()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.drainEvents()
@@ -186,6 +219,7 @@ func (s *RealtimeSession) AskAudio(ctx context.Context, pcm []int16, sampleRate 
 		return nil, 0, err
 	}
 	input = normalizeInputAudio(input)
+	span.AddEvent("audio.prepared")
 	if len(input) == 0 {
 		return nil, audio.AzureSampleRate, nil
 	}
@@ -220,9 +254,11 @@ func (s *RealtimeSession) AskAudio(ctx context.Context, pcm []int16, sampleRate 
 	if err := s.createResponse("audio"); err != nil {
 		return nil, 0, err
 	}
+	span.AddEvent("realtime.response.requested")
 	s.logger.Info("azure.response_started", "session_id", s.id)
 	var output []byte
 	var pendingCalls []functionCall
+	firstAudio := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -241,17 +277,20 @@ func (s *RealtimeSession) AskAudio(ctx context.Context, pcm []int16, sampleRate 
 				if err != nil {
 					return nil, 0, err
 				}
+				if !firstAudio && len(chunk) > 0 {
+					span.AddEvent("realtime.first_audio")
+					firstAudio = true
+				}
 				output = append(output, chunk...)
 			case "response.done":
+				recordResponseCompletion(span, ev.Response)
 				if len(pendingCalls) > 0 {
-					if err := s.sayLookupFiller(ctx, interims.Audio); err != nil {
-						return nil, 0, err
-					}
-					if err := s.runFunctionsAndRespond(ctx, pendingCalls, "audio", interims.Text); err != nil {
+					if err := s.runAudioFunctionsAndRespond(ctx, pendingCalls, interims); err != nil {
 						return nil, 0, err
 					}
 					pendingCalls = nil
 					output = nil
+					firstAudio = false
 					continue
 				}
 				s.logger.Info("azure.response_finished", "session_id", s.id, "bytes", len(output))
@@ -272,7 +311,9 @@ func (s *RealtimeSession) AskAudio(ctx context.Context, pcm []int16, sampleRate 
 	}
 }
 
-func (s *RealtimeSession) AskText(ctx context.Context, text string) (string, error) {
+func (s *RealtimeSession) AskText(ctx context.Context, text string) (result string, resultErr error) {
+	ctx, span := tracing.Start(ctx, "realtime.text")
+	defer func() { tracing.Finish(span, resultErr) }()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if strings.TrimSpace(text) == "" {
@@ -294,6 +335,7 @@ func (s *RealtimeSession) AskText(ctx context.Context, text string) (string, err
 	if err := s.createResponse("text"); err != nil {
 		return "", err
 	}
+	span.AddEvent("realtime.response.requested")
 	s.logger.Info("azure.text_response_started", "session_id", s.id)
 	var out strings.Builder
 	var pendingCalls []functionCall
@@ -313,6 +355,7 @@ func (s *RealtimeSession) AskText(ctx context.Context, text string) (string, err
 			case "response.output_text.delta", "response.text.delta":
 				out.WriteString(ev.Delta)
 			case "response.done":
+				recordResponseCompletion(span, ev.Response)
 				if len(pendingCalls) > 0 {
 					if err := s.runFunctionsAndRespond(ctx, pendingCalls, "text", nil); err != nil {
 						return "", err
@@ -510,6 +553,15 @@ func (s *RealtimeSession) waitInputCleared(ctx context.Context) error {
 }
 
 func (s *RealtimeSession) instructions() string {
+	if s.iqChannel {
+		if s.personalChannel {
+			return "You are a concise private push-to-talk assistant. Always use query_iq_channel for grounded answers, including personal requests. The server resolves only the originating speaker's explicitly linked account. Never select identities or claim write actions. If authorization, refresh or consent fails, explain that the user must open IQ account linking or its real browser consent flow. Do not invent successful results."
+		}
+		return "You are a concise push-to-talk assistant for operational and maintenance questions. " +
+			"Use query_iq_channel for grounded operational answers. Preserve asset identifiers. " +
+			"Do not claim personal Work IQ access or perform actions. If a query fails, say it failed. " +
+			"Speak briefly and naturally; do not read tool names or citation URLs aloud."
+	}
 	var out strings.Builder
 	out.WriteString(SystemPrompt)
 	if s.telemetry != nil {
@@ -517,11 +569,20 @@ func (s *RealtimeSession) instructions() string {
 	}
 	if s.foundryIQ != nil {
 		out.WriteString(foundryIQPrompt)
+		if s.foundryIQ.ProceduresEnabled() {
+			out.WriteString("\nFor static operating procedure and policy guidance, use query_operating_procedures instead of the general manuals tool. Use the original question, not a canned phrase. This returns reference evidence, never current job status, actual approvals, or personal Microsoft 365 facts. Do not silently substitute another source if the selected procedure source is unavailable or has no match. Summarize briefly, preserving limitations and approval requirements; do not read hashes or citation URLs aloud.")
+		}
 	}
 	return out.String()
 }
 
 func (s *RealtimeSession) toolDefinitions() []telemetry.ToolDefinition {
+	if s.iqChannel {
+		if s.foundryIQ == nil {
+			return nil
+		}
+		return s.foundryIQ.Definitions()
+	}
 	var defs []telemetry.ToolDefinition
 	if s.telemetry != nil {
 		defs = append(defs, s.telemetry.Definitions()...)
@@ -585,7 +646,11 @@ func (s *RealtimeSession) runFunctionsAndRespond(ctx context.Context, calls []fu
 		}
 		outputs = append(outputs, result)
 	}
-	return s.createToolResponse(modality, outputs)
+	err := s.createToolResponse(modality, outputs)
+	if err == nil {
+		trace.SpanFromContext(ctx).AddEvent("realtime.response.requested")
+	}
+	return err
 }
 
 func (s *RealtimeSession) runFunction(ctx context.Context, call functionCall, textInterim conversation.TextInterim) error {
@@ -596,7 +661,9 @@ func (s *RealtimeSession) runFunction(ctx context.Context, call functionCall, te
 	return s.publishFunctionOutput(ctx, result)
 }
 
-func (s *RealtimeSession) executeFunction(ctx context.Context, call functionCall, textInterim conversation.TextInterim) (functionOutput, error) {
+func (s *RealtimeSession) executeFunction(ctx context.Context, call functionCall, textInterim conversation.TextInterim) (result functionOutput, resultErr error) {
+	ctx, span := tracing.Start(ctx, "realtime.tool")
+	defer func() { tracing.Finish(span, resultErr) }()
 	if err := ctx.Err(); err != nil {
 		return functionOutput{}, err
 	}
@@ -613,6 +680,7 @@ func (s *RealtimeSession) executeFunction(ctx context.Context, call functionCall
 		return functionOutput{}, ctx.Err()
 	}
 	if err != nil {
+		span.SetStatus(codes.Error, "tool failed")
 		output = fmt.Sprintf(`{"error":%q}`, err.Error())
 		s.logger.Warn("azure.tool_call_failed", "session_id", s.id, "tool", call.Name, "error", err.Error())
 	} else {
@@ -636,11 +704,17 @@ func (s *RealtimeSession) publishFunctionOutput(ctx context.Context, result func
 }
 
 func (s *RealtimeSession) runTool(ctx context.Context, call functionCall, textInterim conversation.TextInterim) (string, error) {
+	if s.iqChannel && (s.foundryIQ == nil || call.Name != "query_iq_channel") {
+		return "", fmt.Errorf("tool %q is unavailable in the read-only IQ channel", call.Name)
+	}
 	if call.Name == "send_zello_chat_message" {
 		return s.sendZelloChat(ctx, call.Arguments, textInterim)
 	}
-	if s.foundryIQ != nil && call.Name == "query_foundry_iq_manuals" {
+	if s.foundryIQ != nil && s.foundryIQ.Handles(call.Name) {
 		fctx := foundryiq.WithCallContext(ctx, s.id, call.Name)
+		if s.iqChannel {
+			fctx = foundryiq.WithSender(fctx, conversation.SpeakerFromContext(ctx))
+		}
 		// Prefer the durable Zello speaker over s.id (this Realtime
 		// session's own, ephemeral, ID) for Foundry session-reuse
 		// chaining: s.id changes every time MIRA_CONVERSATION_TIMEOUT
@@ -684,10 +758,12 @@ func (s *RealtimeSession) sendZelloChat(ctx context.Context, arguments string, t
 	return fmt.Sprintf(`{"sent":true,"bytes":%d}`, len(text)), nil
 }
 
-func (s *RealtimeSession) sayLookupFiller(ctx context.Context, interim conversation.AudioInterim) error {
+func (s *RealtimeSession) sayLookupFiller(ctx context.Context, interim conversation.AudioInterim) (resultErr error) {
 	if interim == nil || strings.TrimSpace(s.filler) == "" {
 		return nil
 	}
+	ctx, span := tracing.Start(ctx, "realtime.filler")
+	defer func() { tracing.Finish(span, resultErr) }()
 	if err := s.sendJSON(map[string]any{
 		"type": "response.create",
 		"response": map[string]any{
@@ -701,7 +777,9 @@ func (s *RealtimeSession) sayLookupFiller(ctx context.Context, interim conversat
 		return err
 	}
 	s.logger.Info("azure.lookup_filler_started", "session_id", s.id, "phrase", s.filler)
+	span.AddEvent("realtime.response.requested")
 	var output []byte
+	firstAudio := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -716,8 +794,13 @@ func (s *RealtimeSession) sayLookupFiller(ctx context.Context, interim conversat
 				if err != nil {
 					return err
 				}
+				if !firstAudio && len(chunk) > 0 {
+					span.AddEvent("realtime.first_audio")
+					firstAudio = true
+				}
 				output = append(output, chunk...)
 			case "response.done":
+				recordResponseCompletion(span, ev.Response)
 				if !sameSpokenPhrase(extractResponseText(ev.Response), s.filler) {
 					s.logger.Warn("azure.lookup_filler_rejected", "session_id", s.id, "reason", "missing_or_mismatched_transcript")
 					return nil

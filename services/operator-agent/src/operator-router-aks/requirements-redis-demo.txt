@@ -1,0 +1,4 @@
+-r requirements-distribution.txt
+
+# Local-only ASGI trial; not included in the production image requirements.
+uvicorn==0.46.0

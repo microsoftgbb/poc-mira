@@ -1,0 +1,5 @@
+# Standalone approved-release publisher and optional runtime distribution.
+# No Foundry hosting SDK is required by tools/procedure_release.py.
+redis==8.1.0
+redis-entraid==1.2.1
+azure-identity==1.24.0

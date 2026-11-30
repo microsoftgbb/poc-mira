@@ -26,13 +26,15 @@ const (
 )
 
 type Config struct {
-	Endpoint     string
-	Username     string
-	Password     string
-	Channel      string
-	AuthToken    string
-	MaxRXSeconds int
-	MaxTXSeconds int
+	Endpoint        string
+	Username        string
+	Password        string
+	Channel         string
+	AuthToken       string
+	MaxRXSeconds    int
+	MaxTXSeconds    int
+	DirectedReplies bool
+	PrivateInbound  bool
 }
 
 type Client struct {
@@ -284,6 +286,12 @@ func (c *Client) handleText(ctx context.Context, data []byte) error {
 			c.logger.Warn("zello.channel_offline", "channel", event.Channel, "reason", event.Error)
 		}
 	case "on_stream_start":
+		if c.cfg.PrivateInbound && !directedTo(event.For, c.cfg.Username) {
+			return nil
+		}
+		if c.cfg.DirectedReplies && (event.Channel != c.cfg.Channel || event.From == "" || event.From == c.cfg.Username) {
+			return nil
+		}
 		if event.Codec != "opus" || event.Type != "audio" {
 			return nil
 		}
@@ -323,10 +331,14 @@ func (c *Client) handleText(ctx context.Context, data []byte) error {
 			c.logger.Warn("zello.rx_dropped", "reason", "transmission_queue_full")
 		}
 	case "on_text_message":
+		if c.cfg.PrivateInbound && !directedTo(event.For, c.cfg.Username) {
+			return nil
+		}
 		if event.Channel != c.cfg.Channel {
 			return nil
 		}
 		msg := conversation.TextMessage{
+			Private:   directedTo(event.For, c.cfg.Username),
 			Channel:   event.Channel,
 			Speaker:   event.From,
 			MessageID: event.MessageID,
@@ -348,7 +360,27 @@ func (c *Client) handleText(ctx context.Context, data []byte) error {
 	return nil
 }
 
+func directedTo(raw json.RawMessage, username string) bool {
+	var one string
+	if json.Unmarshal(raw, &one) == nil {
+		return one == username
+	}
+	var many []string
+	if json.Unmarshal(raw, &many) == nil {
+		for _, target := range many {
+			if target == username {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (c *Client) TransmitText(ctx context.Context, text string) error {
+	recipient, err := c.replyRecipient(ctx)
+	if err != nil {
+		return err
+	}
 	c.txMu.Lock()
 	defer c.txMu.Unlock()
 	if err := c.waitTXSpacing(ctx); err != nil {
@@ -361,6 +393,7 @@ func (c *Client) TransmitText(ctx context.Context, text string) error {
 		Command: "send_text_message",
 		Channel: c.cfg.Channel,
 		Text:    text,
+		For:     recipient,
 	}
 	select {
 	case c.writes <- msg:
@@ -466,10 +499,15 @@ func (c *Client) waitTXSpacing(ctx context.Context) error {
 }
 
 func (c *Client) startTransmitStream(ctx context.Context) (Response, error) {
+	recipient, err := c.replyRecipient(ctx)
+	if err != nil {
+		return Response{}, err
+	}
 	for attempt := 1; attempt <= txStartAttempts; attempt++ {
 		resp, err := c.call(ctx, &StartStreamRequest{
 			Command:        "start_stream",
 			Channel:        c.cfg.Channel,
+			For:            recipient,
 			Type:           "audio",
 			Codec:          "opus",
 			CodecHeader:    MakeCodecHeader(audio.ZelloSampleRate, 1, audio.PacketMS),
@@ -492,6 +530,17 @@ func (c *Client) startTransmitStream(ctx context.Context) (Response, error) {
 		}
 	}
 	return Response{}, errors.New("zello start_stream failed")
+}
+
+func (c *Client) replyRecipient(ctx context.Context) (string, error) {
+	if !c.cfg.DirectedReplies {
+		return "", nil
+	}
+	speaker := conversation.SpeakerFromContext(ctx)
+	if strings.TrimSpace(speaker) == "" || speaker == c.cfg.Username {
+		return "", errors.New("directed reply requires an originating speaker")
+	}
+	return speaker, nil
 }
 
 func isWoodpeckerProhibited(err string) bool {
