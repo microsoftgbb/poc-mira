@@ -1,0 +1,54 @@
+{
+  "authority": "curated-planning-training-reference",
+  "corpus_revision": "4db583a6d270d669b6b26b6466f435e21241b3a1a76b190e64ebeeb7407b1e31",
+  "curation_revision": "c2510c30c7618a3af24f4e57ae7838bfa109c0d47fc976c2ef65a459b1649404",
+  "documents": [
+    {
+      "content": "# Synthetic materials policy\n\n## 7. Critical spares\nSYNTHETIC TEST ONLY. Invented approval roles for retrieval tests:\nRegional operations manager and Stores lead for planned work;\nDirector, Asset Management and Manager, Supply Chain for minimum-stock exceptions;\nVice-President, Operations or on-call delegate for the emergency example.\nThese role labels confer no actual authority.\n\n## 11. Exceptions\nSYNTHETIC TEST ONLY. A non-standard substitute part example requires\nAsset owner and engineering delegate signoff. Named work order documentation\nis part of this invented example. No real substitution is approved.\n",
+      "content_revision": "dadbfc18b30f23bb1c2ef7830ee688dbfacff044800ee666ea9ecbdae7efba92",
+      "id": "policies/materials-and-critical-spares-policy.md",
+      "source_revision": "dadbfc18b30f23bb1c2ef7830ee688dbfacff044800ee666ea9ecbdae7efba92",
+      "title": "Synthetic materials policy"
+    },
+    {
+      "content": "# Synthetic material reservation\n\n## 6. Stock position definitions\nSYNTHETIC TEST ONLY. Never promise on-order material as available.\nThis invented inventory workflow requires material received, inspected, and reserved first.\n\n## 7. Reservation result\nSYNTHETIC TEST ONLY. Partial reservation only means WAITING_MATERIAL,\nunless split work is approved. No inventory or approval is represented here.\n",
+      "content_revision": "b04951d2c8606f39d457d2da4b2893e7a4f9d68b2533181749d0905719038785",
+      "id": "procedures/material-request-and-replenishment.md",
+      "source_revision": "b04951d2c8606f39d457d2da4b2893e7a4f9d68b2533181749d0905719038785",
+      "title": "Synthetic material reservation"
+    },
+    {
+      "content": "# Synthetic estimated reading\n\n## 4. Why an estimated read happens\nSYNTHETIC TEST ONLY. An estimated meter reading is not automatically an error.\nDo not imply a verified billing error without evidence. No adjustment is approved here.\n\n## 9. Adjustment decision\nSYNTHETIC TEST ONLY. No adjustment without a verified discrepancy.\nAn estimate is not automatically an error. Do not imply this is a billing decision.\n",
+      "content_revision": "e5350d8b85d503fac0dee7f28ec7eece0ce9e306fc8ef6468587e379769a7c69",
+      "id": "procedures/meter-exception-and-billing-correction.md",
+      "source_revision": "e5350d8b85d503fac0dee7f28ec7eece0ce9e306fc8ef6468587e379769a7c69",
+      "title": "Synthetic estimated reading"
+    },
+    {
+      "content": "# Synthetic outage timestamps\n\n## 1. When to run this procedure\nSYNTHETIC TEST ONLY. Record the earliest defensible time and its uncertainty.\nDo not move the start time later merely because notification arrived later.\n\n## 4. What you need before you triage\nSYNTHETIC TEST ONLY. The interruption, not notification, determines the\nearliest defensible time. Do not move the start time later.\nNo actual outage or incident record is included.\n",
+      "content_revision": "5b2564f30e776be725d2d84c266b65553c92caf263ccbc519a75b835717f2450",
+      "id": "procedures/outage-response.md",
+      "source_revision": "5b2564f30e776be725d2d84c266b65553c92caf263ccbc519a75b835717f2450",
+      "title": "Synthetic outage timestamps"
+    },
+    {
+      "content": "# Synthetic permit metadata\n\n## 4. What you need before requesting\nSYNTHETIC TEST ONLY. Request metadata includes Device names and numbers,\nCount of customers, a time window, and the crew in charge.\nThis fixture is not a switching instruction or a permit.\n\n## 7. Approval checks\nSYNTHETIC TEST ONLY. Device names and numbers must match reviewed metadata.\nCount of customers and the crew in charge are sample fields only.\n\n## 10. Stop and escalate\nSYNTHETIC TEST ONLY. If device identity does not match the permit: Immediately\nstop and ask the responsible coordinator. If uncertain, stop.\nThis retrieval example never authorizes switching.\n",
+      "content_revision": "d255cb0253a43c78ae251407588e9038e0a475e5ba17cf62cf04ffdad3660e53",
+      "id": "procedures/switching-and-work-protection.md",
+      "source_revision": "d255cb0253a43c78ae251407588e9038e0a475e5ba17cf62cf04ffdad3660e53",
+      "title": "Synthetic permit metadata"
+    },
+    {
+      "content": "# Synthetic work-order readiness\n\n## 3. Words used here\nSYNTHETIC TEST ONLY. Skill, material, and permit checks precede READY.\nScope, need, priority describe APPROVED; approved work can still be blocked.\n\n## 4. What approved actually requires\nSYNTHETIC TEST ONLY. Scope, need, priority and approval do not establish readiness.\nSkill, material, and permit constraints can mean work will still be blocked.\n\n## 7. State path and allowed moves\nSYNTHETIC TEST ONLY. A reviewer checks readiness externally, then records the result.\nAll required material is reserved before READY. Otherwise use WAITING_MATERIAL.\nThese invented states authorize no operational action.\n\n## 10. Scheduling boundary\nSYNTHETIC TEST ONLY. Scheduling requires READY, not merely APPROVED.\nSkill, material, and permit checks are performed externally.\nAll required material is reserved; approval alone is insufficient.\n",
+      "content_revision": "cf2d1d085f6f2132e8701819cad596f0da3b75cbaf473bd09dc799b4fb488b59",
+      "id": "procedures/work-order-intake-and-readiness.md",
+      "source_revision": "cf2d1d085f6f2132e8701819cad596f0da3b75cbaf473bd09dc799b4fb488b59",
+      "title": "Synthetic work-order readiness"
+    }
+  ],
+  "format_version": 1,
+  "notice": "Curated pack-authored planning/training reference only; not approved field switching instructions or manufacturer manuals. This does not authorize switching, field execution, or a decision on any live record.",
+  "organization_name": "Synthetic Training Organization",
+  "organization_namespace": "synthetic-training-organization",
+  "source_namespace": "synthetic-tests/procedures"
+}

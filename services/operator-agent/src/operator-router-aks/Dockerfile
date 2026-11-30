@@ -5,6 +5,9 @@ WORKDIR /app
 COPY . user_agent/
 WORKDIR /app/user_agent
 
+# Procedure retrieval is off by default. Mount separately reviewed, read-only
+# assets at deployment time; test fixtures and release data are not image inputs.
+
 RUN if [ -f requirements.txt ]; then \
         pip install -r requirements.txt; \
     else \

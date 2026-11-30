@@ -30,6 +30,7 @@ import logging
 import os
 from datetime import datetime, timedelta
 from typing import Optional
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from msal import PublicClientApplication, SerializableTokenCache
@@ -38,17 +39,14 @@ logger = logging.getLogger("operator_router.shifts")
 
 GRAPH_SCOPES = ["https://graph.microsoft.com/Schedule.Read.All", "https://graph.microsoft.com/User.ReadBasic.All"]
 
-# "Manufacturing and Supply" team -- the only Shifts-enabled team wired up
-# so far. groupId taken from the Teams deep link the user shared
-# (2026-09-02): .../conversations?groupId=12cbb7b7-...&tenantId=...
-DEFAULT_TEAM_ID = os.getenv("SHIFTS_TEAM_ID", "12cbb7b7-000a-47f2-b991-bff1b9188166")
+# Team authority must be configured explicitly; never borrow a sample tenant.
+DEFAULT_TEAM_ID = os.getenv("SHIFTS_TEAM_ID", "")
 DEFAULT_TEAM_NAME = os.getenv("SHIFTS_TEAM_NAME", "Manufacturing and Supply")
+SCHEDULING_GROUP_ID = os.getenv("SHIFTS_GROUP_ID", "")
+SCHEDULING_GROUP_NAME = os.getenv("SHIFTS_GROUP_NAME", "")
 
-# Schedule's own local timezone, inferred from live shift data (2026-09-02):
-# a shift shown as "8am-5pm" in the Shifts UI came back as
-# 14:00-23:00Z -- that's UTC-6, i.e. America/Denver (Mountain), not the
-# caller's own timezone. Shifts entries carry no explicit timezone field on
-# the wire, so this has to be fixed per-team rather than derived per-call.
+# Configure from the team's Graph /schedule timeZone, not the radio caller's
+# timezone. Shift timestamps are UTC; calendar-day boundaries are local.
 SCHEDULE_TIMEZONE = ZoneInfo(os.getenv("SHIFTS_TEAM_TIMEZONE", "America/Denver"))
 
 
@@ -105,6 +103,45 @@ def _resolve_display_name(user_id: str, token: str, timeout_seconds: float) -> s
     return response.json().get("displayName", user_id)
 
 
+def _shift_pages(team_id: str, token: str, timeout_seconds: float) -> list[dict]:
+    import httpx
+
+    url = f"https://graph.microsoft.com/v1.0/teams/{team_id}/schedule/shifts"
+    seen = set()
+    shifts = []
+    with httpx.Client(headers={"Authorization": "Bearer " + token},
+                      timeout=timeout_seconds) as client:
+        while url:
+            parsed = urlsplit(url)
+            if (parsed.scheme != "https" or parsed.netloc != "graph.microsoft.com"
+                    or parsed.path != f"/v1.0/teams/{team_id}/schedule/shifts"
+                    or url in seen or len(seen) >= 100):
+                raise ShiftsUnavailable("Invalid or excessive Shifts pagination; no complete result.")
+            seen.add(url)
+            response = client.get(url)
+            if response.status_code != 200:
+                raise ShiftsUnavailable(f"Shifts lookup failed (HTTP {response.status_code}).")
+            data = response.json()
+            if not isinstance(data, dict) or not isinstance(data.get("value"), list):
+                raise ShiftsUnavailable("Shifts returned an invalid collection.")
+            shifts.extend(data["value"])
+            url = data.get("@odata.nextLink")
+            if url is not None and not isinstance(url, str):
+                raise ShiftsUnavailable("Shifts returned invalid pagination.")
+    return shifts
+
+
+def _interval(shared: dict) -> tuple[datetime, datetime]:
+    try:
+        start = datetime.fromisoformat(shared["startDateTime"].replace("Z", "+00:00"))
+        end = datetime.fromisoformat(shared["endDateTime"].replace("Z", "+00:00"))
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise ShiftsUnavailable("Shifts returned an invalid time interval.") from exc
+    if start.tzinfo is None or end.tzinfo is None or end <= start:
+        raise ShiftsUnavailable("Shifts returned an invalid time interval.")
+    return start.astimezone(SCHEDULE_TIMEZONE), end.astimezone(SCHEDULE_TIMEZONE)
+
+
 def get_shift_schedule(
     date_str: Optional[str],
     app_id: str,
@@ -113,49 +150,75 @@ def get_shift_schedule(
     team_id: str = DEFAULT_TEAM_ID,
     team_name: str = DEFAULT_TEAM_NAME,
     timeout_seconds: float = 30.0,
+    *,
+    active_now: bool = False,
+    group_id: str = SCHEDULING_GROUP_ID,
+    group_name: str = SCHEDULING_GROUP_NAME,
 ) -> str:
-    """Returns a plain-text summary of who is on shift for the given team on
-    the given local calendar date (YYYY-MM-DD, or None/"today" for today in
-    the schedule's own timezone). Resolves userIds to display names."""
+    """Read published shifts active now or overlapping a local calendar date."""
     import httpx
 
-    if not date_str or date_str.lower() == "today":
-        target_date = datetime.now(SCHEDULE_TIMEZONE).date()
+    if not team_id:
+        raise ShiftsUnavailable("SHIFTS_TEAM_ID must identify the authorized team.")
+    now = datetime.now(SCHEDULE_TIMEZONE)
+    date_value = (date_str or "today").strip().lower()
+    if active_now and date_value != "today":
+        raise ShiftsUnavailable("Choose active_now without a date, or a calendar-date lookup.")
+    if date_value in ("today", "tomorrow", "yesterday"):
+        target_date = now.date() + timedelta(
+            days={"today": 0, "tomorrow": 1, "yesterday": -1}[date_value]
+        )
     else:
-        target_date = datetime.strptime(date_str, "%Y-%m-%d").date()
+        try:
+            target_date = datetime.strptime(date_value, "%Y-%m-%d").date()
+        except ValueError as exc:
+            raise ShiftsUnavailable("Use YYYY-MM-DD, today, tomorrow, or yesterday.") from exc
 
     day_start_local = datetime(target_date.year, target_date.month, target_date.day, tzinfo=SCHEDULE_TIMEZONE)
     day_end_local = day_start_local + timedelta(days=1)
 
     token = _get_graph_token(app_id, tenant_id, cache_path)
-
-    response = httpx.get(
-        f"https://graph.microsoft.com/v1.0/teams/{team_id}/schedule/shifts",
-        headers={"Authorization": "Bearer " + token},
-        timeout=timeout_seconds,
-    )
-    if response.status_code != 200:
-        raise ShiftsUnavailable(f"Shifts lookup failed ({response.status_code}): {response.text[:300]}")
-
-    shifts = response.json().get("value", [])
+    try:
+        shifts = _shift_pages(team_id, token, timeout_seconds)
+    except (httpx.RequestError, ValueError) as exc:
+        raise ShiftsUnavailable("Could not retrieve the complete published schedule.") from exc
     matches = []
+    draft_matches = 0
     for shift in shifts:
-        shared = shift.get("sharedShift") or shift.get("draftShift")
-        if not shared or not shared.get("startDateTime"):
+        if not isinstance(shift, dict):
+            raise ShiftsUnavailable("Shifts returned an invalid entry.")
+        if group_id and shift.get("schedulingGroupId") != group_id:
             continue
-        start = datetime.fromisoformat(shared["startDateTime"].replace("Z", "+00:00")).astimezone(SCHEDULE_TIMEZONE)
-        if day_start_local <= start < day_end_local:
-            end = datetime.fromisoformat(shared["endDateTime"].replace("Z", "+00:00")).astimezone(SCHEDULE_TIMEZONE)
-            matches.append((start, end, shift["userId"]))
+        # Draft edits never replace the published roster or imply coverage.
+        shared = shift.get("sharedShift")
+        candidate = shared or shift.get("draftShift")
+        if candidate is None:
+            continue
+        start, end = _interval(candidate)
+        overlaps = start <= now < end if active_now else start < day_end_local and end > day_start_local
+        if overlaps:
+            if not shared:
+                draft_matches += 1
+            else:
+                user_id = shift.get("userId")
+                if not isinstance(user_id, str) or not user_id:
+                    raise ShiftsUnavailable("A published shift has no assigned user.")
+                matches.append((start, end, user_id))
 
+    scope = f"{team_name} / {group_name}" if group_name else team_name
+    period = f"right now ({now:%Y-%m-%d %H:%M %Z})" if active_now else f"on {target_date.isoformat()} ({SCHEDULE_TIMEZONE})"
     if not matches:
-        return f"No one is scheduled on the {team_name} shift for {target_date.isoformat()}."
+        note = " Unpublished draft shifts exist; share the schedule with the team." if draft_matches else ""
+        return f"No published coverage found for {scope} {period}.{note}"
 
-    matches.sort(key=lambda m: m[0])
+    matches.sort(key=lambda m: (m[0], m[2]))
     lines = []
     for start, end, user_id in matches:
-        name = _resolve_display_name(user_id, token, timeout_seconds)
-        lines.append(f"{name}: {start.strftime('%-I:%M %p')}-{end.strftime('%-I:%M %p')}")
+        try:
+            name = _resolve_display_name(user_id, token, timeout_seconds)
+        except (httpx.RequestError, ValueError) as exc:
+            raise ShiftsUnavailable("Could not resolve a scheduled person's name.") from exc
+        lines.append(f"{name}: {start:%Y-%m-%d %I:%M %p %Z} to {end:%Y-%m-%d %I:%M %p %Z}")
 
     logger.info("shifts.lookup_finished team=%s date=%s count=%d", team_name, target_date.isoformat(), len(matches))
-    return f"{team_name} shift for {target_date.isoformat()}: " + "; ".join(lines)
+    return f"Published coverage for {scope} {period}: " + "; ".join(lines)

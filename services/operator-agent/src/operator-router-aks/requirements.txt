@@ -1,11 +1,18 @@
-agent-framework-foundry
-agent-framework-foundry-hosting>=1.0.0a260630
+# Host middleware and model transport extension points are verified at these versions.
+agent-framework-foundry==1.11.0
+agent-framework-foundry-hosting==1.0.0b260827
 
 # Used only to call the two downstream Waypoint agents' own Responses API
 # endpoints directly (see main.py's _call_downstream_agent). No Fabric/
-# OneLake/Redis dependencies here -- this router has no domain data of its
+# OneLake dependencies here -- this router has no live domain data of its
 # own, unlike operator-persona-agent-aks.
 httpx
+
+# Default-off, bounded OTLP HTTP export; no automatic GenAI instrumentation.
+-r requirements-tracing.txt
+
+# Optional distribution/publisher dependencies; no imports in bundled mode.
+-r requirements-distribution.txt
 
 # Silent-only token refresh for the Work IQ tool (see workiq_client.py).
 # Work IQ has no application-only auth mode; this uses a genuinely
