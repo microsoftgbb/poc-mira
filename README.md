@@ -10,6 +10,14 @@ conversation, routes the question to an appropriate source, and returns a concis
 spoken answer. Reviewed procedures and live operational evidence keep separate
 source and authorization boundaries.
 
+## Videos
+
+Architecture and demo videos from Microsoft Global Black Belts:
+
+- [MIRA: AI Over Radio: Architecture with Azure, AKS and Microsoft IQ](https://www.youtube.com/watch?v=ONIR2dHLz4U)
+- [MIRA: IA por rádio: Arquitetura com Azure, AKS e Microsoft IQ](https://www.youtube.com/watch?v=zWKI7R3e9nY)
+- [MIRA radio first demo](https://www.youtube.com/watch?v=7IRGnQLiT-c)
+
 ## Example conversation
 
 Illustrative offline exchange, not a recording or operational traffic. The name,
