@@ -1,7 +1,10 @@
 # Mira
 
-**AI copilot for frontline radio operations.** Mira accepts operational
-questions over push-to-talk radio and returns concise, grounded spoken answers.
+**Operational intelligence. Situational awareness. Over radio.**
+
+Mira connects push-to-talk conversations to reviewed procedures, live operational
+data, and workplace knowledge—so teams can understand the situation without
+leaving the radio.
 
 <img src="https://raw.githubusercontent.com/dcasati/mira/main/docs/diagrams/github-gifs/MiraOverviewFlow.gif" alt="Animated MIRA architecture overview: radio interaction, grounded answers, and governed content">
 
@@ -9,6 +12,14 @@ Start with **“Operator, …”** or **“Dispatcher, …”**. Mira handles th
 conversation, routes the question to an appropriate source, and returns a concise
 spoken answer. Reviewed procedures and live operational evidence keep separate
 source and authorization boundaries.
+
+## Videos
+
+Architecture and demo videos from Microsoft Global Black Belts:
+
+- [MIRA: AI Over Radio: Architecture with Azure, AKS and Microsoft IQ](https://www.youtube.com/watch?v=ONIR2dHLz4U)
+- [MIRA: IA por rádio: Arquitetura com Azure, AKS e Microsoft IQ](https://www.youtube.com/watch?v=zWKI7R3e9nY)
+- [MIRA radio first demo](https://www.youtube.com/watch?v=7IRGnQLiT-c)
 
 ## Example conversation
 
