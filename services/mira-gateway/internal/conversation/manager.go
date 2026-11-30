@@ -8,7 +8,9 @@ import (
 
 	"github.com/dcasati/mira/internal/audio"
 	"github.com/dcasati/mira/internal/metrics"
+	"github.com/dcasati/mira/internal/tracing"
 	"github.com/dcasati/mira/internal/wakeword"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type Transmission struct {
@@ -22,6 +24,7 @@ type Transmission struct {
 }
 
 type TextMessage struct {
+	Private   bool
 	Channel   string
 	Speaker   string
 	MessageID uint32
@@ -54,19 +57,20 @@ type Transmitter interface {
 }
 
 type Manager struct {
-	mu          sync.Mutex
-	conv        Conversation
-	timeout     time.Duration
-	botUsername string
-	wakeWord    string
-	detector    wakeword.Detector
-	resampler   audio.Resampler
-	azure       AzureFactory
-	tx          Transmitter
-	logger      *slog.Logger
-	metrics     *metrics.Metrics
-	session     AzureSession
-	now         func() time.Time
+	IsolateSpeakers bool
+	mu              sync.Mutex
+	conv            Conversation
+	timeout         time.Duration
+	botUsername     string
+	wakeWord        string
+	detector        wakeword.Detector
+	resampler       audio.Resampler
+	azure           AzureFactory
+	tx              Transmitter
+	logger          *slog.Logger
+	metrics         *metrics.Metrics
+	session         AzureSession
+	now             func() time.Time
 }
 
 func NewManager(timeout time.Duration, botUsername, wakeWord string, detector wakeword.Detector, resampler audio.Resampler, azure AzureFactory, tx Transmitter, logger *slog.Logger, metrics *metrics.Metrics) *Manager {
@@ -91,7 +95,9 @@ func (m *Manager) Snapshot() Conversation {
 	return m.conv
 }
 
-func (m *Manager) HandleTransmission(ctx context.Context, t Transmission) error {
+func (m *Manager) HandleTransmission(ctx context.Context, t Transmission) (resultErr error) {
+	ctx, span := tracing.Start(ctx, "radio.turn.audio", trace.WithNewRoot())
+	defer func() { tracing.Finish(span, resultErr) }()
 	if t.Speaker == "" || t.Speaker == m.botUsername {
 		m.logger.Info("zello.rx_ignored", "speaker", t.Speaker, "reason", "self_or_unknown")
 		return nil
@@ -131,11 +137,13 @@ func (m *Manager) HandleTransmission(ctx context.Context, t Transmission) error 
 	} else {
 		sendPCM = t.PCM
 	}
+	span.AddEvent("audio.processed")
 
 	session, err := m.ensureSession(ctx, t.Speaker)
 	if err != nil {
 		return err
 	}
+	linkSession(span, session)
 
 	ctx = WithSpeaker(ctx, t.Speaker)
 
@@ -144,8 +152,8 @@ func (m *Manager) HandleTransmission(ctx context.Context, t Transmission) error 
 	m.mu.Unlock()
 
 	respPCM, respRate, err := session.AskAudio(ctx, sendPCM, sendRate, ToolInterims{
-		Audio: m.tx.TransmitPCM,
-		Text:  m.tx.TransmitText,
+		Audio: m.transmitPCM,
+		Text:  m.transmitText,
 	})
 
 	m.mu.Lock()
@@ -159,7 +167,7 @@ func (m *Manager) HandleTransmission(ctx context.Context, t Transmission) error 
 	if len(respPCM) == 0 {
 		return nil
 	}
-	if err := m.tx.TransmitPCM(ctx, respPCM, respRate); err != nil {
+	if err := m.transmitPCM(ctx, respPCM, respRate); err != nil {
 		return err
 	}
 
@@ -171,7 +179,9 @@ func (m *Manager) HandleTransmission(ctx context.Context, t Transmission) error 
 	return nil
 }
 
-func (m *Manager) HandleTextMessage(ctx context.Context, msg TextMessage) error {
+func (m *Manager) HandleTextMessage(ctx context.Context, msg TextMessage) (resultErr error) {
+	ctx, span := tracing.Start(ctx, "radio.turn.text", trace.WithNewRoot())
+	defer func() { tracing.Finish(span, resultErr) }()
 	if msg.Speaker == "" || msg.Speaker == m.botUsername {
 		m.logger.Info("zello.text_ignored", "speaker", msg.Speaker, "reason", "self_or_unknown")
 		return nil
@@ -203,6 +213,7 @@ func (m *Manager) HandleTextMessage(ctx context.Context, msg TextMessage) error 
 	if err != nil {
 		return err
 	}
+	linkSession(span, session)
 
 	ctx = WithSpeaker(ctx, msg.Speaker)
 
@@ -223,7 +234,7 @@ func (m *Manager) HandleTextMessage(ctx context.Context, msg TextMessage) error 
 	if reply == "" {
 		return nil
 	}
-	if err := m.tx.TransmitText(ctx, reply); err != nil {
+	if err := m.transmitText(ctx, reply); err != nil {
 		return err
 	}
 	m.mu.Lock()
@@ -232,6 +243,26 @@ func (m *Manager) HandleTextMessage(ctx context.Context, msg TextMessage) error 
 	}
 	m.mu.Unlock()
 	return nil
+}
+
+func linkSession(span trace.Span, session AzureSession) {
+	if linked, ok := session.(interface{ ConnectionSpanContext() trace.SpanContext }); ok {
+		if connection := linked.ConnectionSpanContext(); connection.IsValid() {
+			span.AddLink(tracing.Link(connection))
+		}
+	}
+}
+
+func (m *Manager) transmitPCM(ctx context.Context, pcm []int16, rate int) (err error) {
+	ctx, span := tracing.Start(ctx, "radio.reply.audio")
+	defer func() { tracing.Finish(span, err) }()
+	return m.tx.TransmitPCM(ctx, pcm, rate)
+}
+
+func (m *Manager) transmitText(ctx context.Context, text string) (err error) {
+	ctx, span := tracing.Start(ctx, "radio.reply.text")
+	defer func() { tracing.Finish(span, err) }()
+	return m.tx.TransmitText(ctx, text)
 }
 
 func (m *Manager) RunExpiryLoop(ctx context.Context) {
@@ -255,6 +286,9 @@ func (m *Manager) RunExpiryLoop(ctx context.Context) {
 func (m *Manager) ensureSession(ctx context.Context, speaker string) (AzureSession, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.IsolateSpeakers && m.conv.Speaker != "" && m.conv.Speaker != speaker {
+		m.expireLocked(ctx, "speaker_changed")
+	}
 	if m.conv.State == StateIdle {
 		m.conv.State = StateActivating
 		m.conv.Speaker = speaker

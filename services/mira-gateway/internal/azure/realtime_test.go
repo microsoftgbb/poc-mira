@@ -1,10 +1,38 @@
 package azure
 
 import (
+	"context"
+	"log/slog"
 	"testing"
 
 	"github.com/dcasati/mira/internal/audio"
+	"github.com/dcasati/mira/internal/foundryiq"
 )
+
+func TestIQChannelRejectsUnadvertisedLegacyTools(t *testing.T) {
+	session := &RealtimeSession{iqChannel: true, foundryIQ: foundryiq.NewChannelToolRunner(&foundryiq.Client{})}
+	defs := session.toolDefinitions()
+	if len(defs) != 1 || defs[0].Name != "query_iq_channel" {
+		t.Fatalf("unexpected tools: %+v", defs)
+	}
+	for _, name := range []string{"send_zello_chat_message", "get_device_telemetry", "query_foundry_iq_manuals"} {
+		if _, err := session.runTool(context.Background(), functionCall{Name: name}, nil); err == nil {
+			t.Errorf("accepted forbidden tool %s", name)
+		}
+	}
+}
+
+func TestIQFactoryRejectsImplicitIdentityOrLegacyRunner(t *testing.T) {
+	for _, cfg := range []Config{
+		{IQChannel: true},
+		{IQChannel: true, ManagedIdentityClientID: "test-identity",
+			FoundryIQTool: foundryiq.NewToolRunner(&foundryiq.Client{})},
+	} {
+		if _, err := NewFactory(cfg, nil, slog.Default()); err == nil {
+			t.Fatal("unsafe channel composition accepted")
+		}
+	}
+}
 
 func TestNormalizeInputAudioSkipsEmpty(t *testing.T) {
 	if got := normalizeInputAudio(nil); got != nil {

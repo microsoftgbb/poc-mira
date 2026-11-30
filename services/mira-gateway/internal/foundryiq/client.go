@@ -8,13 +8,18 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
+	"github.com/dcasati/mira/internal/tracing"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // TokenScope is the Entra scope used to call the Foundry hosted agent's
@@ -61,10 +66,16 @@ const (
 // so mira-gateway (itself running in AKS) can skip that overhead
 // entirely when both are deployed in the same cluster.
 type Config struct {
-	ProjectEndpoint string
-	AgentName       string
-	DirectEndpoint  string
-	MaxOutputChars  int
+	ProjectEndpoint           string
+	AgentName                 string
+	DirectEndpoint            string
+	MaxOutputChars            int
+	DirectAPIKey              string
+	RequireDirectAuth         bool
+	LinkingEnabled            bool
+	PersonalEnabled           bool
+	SourceChannel             string
+	ProcedureRetrievalEnabled bool
 }
 
 func WithCallContext(ctx context.Context, sessionID, tool string) context.Context {
@@ -134,13 +145,18 @@ type QueryResult struct {
 
 type responseCreateRequest struct {
 	Input              string `json:"input"`
+	RetrievalSource    string `json:"retrieval_source,omitempty"`
 	PreviousResponseID string `json:"previous_response_id,omitempty"`
+	Sender             string `json:"sender,omitempty"`
+	Mode               string `json:"mode,omitempty"`
+	LinkRevision       string `json:"link_revision,omitempty"`
 }
 
 type responseCreateResponse struct {
-	ID         string `json:"id"`
-	OutputText string `json:"output_text"`
-	Output     []struct {
+	ID              string `json:"id"`
+	RetrievalSource string `json:"retrieval_source"`
+	OutputText      string `json:"output_text"`
+	Output          []struct {
 		Content []struct {
 			Text string `json:"text"`
 		} `json:"content"`
@@ -157,7 +173,16 @@ func NewClient(cfg Config, cred azcore.TokenCredential) (*Client, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	return &Client{cfg: cfg, cred: cred, client: http.DefaultClient, prevByID: make(map[string]conversationState)}, nil
+	httpClient := http.DefaultClient
+	if cfg.DirectAPIKey != "" {
+		httpClient = &http.Client{
+			Timeout: 130 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return errors.New("authenticated direct endpoint redirects are disabled")
+			},
+		}
+	}
+	return &Client{cfg: cfg, cred: cred, client: httpClient, prevByID: make(map[string]conversationState)}, nil
 }
 
 func (c Config) Enabled() bool {
@@ -165,6 +190,29 @@ func (c Config) Enabled() bool {
 }
 
 func (c Config) Validate() error {
+	if c.ProcedureRetrievalEnabled && (strings.TrimSpace(c.DirectEndpoint) == "" || c.RequireDirectAuth || c.LinkingEnabled || c.PersonalEnabled) {
+		return errors.New("procedure retrieval requires the direct operator router, not hosted or IQ channel mode")
+	}
+	if (c.LinkingEnabled || c.PersonalEnabled) && (!c.RequireDirectAuth || c.SourceChannel == "" || strings.ContainsAny(c.SourceChannel, "\r\n")) {
+		return errors.New("account linking requires an authenticated IQ source/channel")
+	}
+	if c.PersonalEnabled && !c.LinkingEnabled {
+		return errors.New("personal requests require account linking")
+	}
+	if c.RequireDirectAuth || c.DirectAPIKey != "" {
+		if !regexp.MustCompile(`^[A-Za-z0-9_-]{43,128}$`).MatchString(c.DirectAPIKey) {
+			return errors.New("FOUNDRY_IQ_DIRECT_API_KEY must be a 43-128 character service credential")
+		}
+		u, err := url.Parse(c.DirectEndpoint)
+		if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return errors.New("authenticated direct endpoint must be an absolute URL without credentials, query or fragment")
+		}
+		ip := net.ParseIP(u.Hostname())
+		loopback := u.Hostname() == "localhost" || (ip != nil && ip.IsLoopback())
+		if u.Scheme != "https" && !(u.Scheme == "http" && loopback) {
+			return errors.New("authenticated direct endpoint requires HTTPS (HTTP loopback is allowed for tests)")
+		}
+	}
 	if !c.Enabled() {
 		return nil
 	}
@@ -208,6 +256,24 @@ func (c Config) Validate() error {
 // has no per-call sandbox to warm up, and its request body is left exactly
 // as before.
 func (c *Client) Query(ctx context.Context, question string) (QueryResult, error) {
+	return c.query(ctx, question, "")
+}
+
+// QueryProcedure selects static reference evidence, never the general agent's live or personal sources.
+func (c *Client) QueryProcedure(ctx context.Context, question string) (QueryResult, error) {
+	if !c.cfg.ProcedureRetrievalEnabled {
+		return QueryResult{}, errors.New("procedure retrieval is not enabled")
+	}
+	return c.query(ctx, question, "curated_procedures")
+}
+
+func (c *Client) query(ctx context.Context, question, retrievalSource string) (result QueryResult, resultErr error) {
+	name := "router.query"
+	if retrievalSource != "" {
+		name = "router.procedure"
+	}
+	ctx, span := tracing.Start(ctx, name, trace.WithSpanKind(trace.SpanKindClient))
+	defer func() { tracing.Finish(span, resultErr) }()
 	question = strings.TrimSpace(question)
 	if question == "" {
 		return QueryResult{}, errors.New("question is required")
@@ -224,7 +290,21 @@ func (c *Client) Query(ctx context.Context, question string) (QueryResult, error
 		previousResponseID = c.lookupPreviousResponseID(convID)
 	}
 
-	body, err := json.Marshal(responseCreateRequest{Input: question, PreviousResponseID: previousResponseID})
+	requestBody := responseCreateRequest{Input: question, PreviousResponseID: previousResponseID, RetrievalSource: retrievalSource}
+	if c.cfg.PersonalEnabled {
+		speaker := senderFromContext(ctx)
+		if err := validSender(speaker); err != nil {
+			return QueryResult{}, err
+		}
+		requestBody.Sender = speaker
+		requestBody.Mode = "personal"
+		revision, _ := ctx.Value(revisionKey{}).(string)
+		if !regexp.MustCompile(`^[0-9a-f-]{36}$`).MatchString(revision) {
+			return QueryResult{}, errors.New("personal request requires the authorized turn's link revision")
+		}
+		requestBody.LinkRevision = revision
+	}
+	body, err := json.Marshal(requestBody)
 	if err != nil {
 		return QueryResult{}, err
 	}
@@ -233,6 +313,13 @@ func (c *Client) Query(ctx context.Context, question string) (QueryResult, error
 	if direct {
 		endpoint = c.cfg.DirectEndpoint + "/responses"
 		agentLabel = "operator-agent-aks"
+		if retrievalSource != "" {
+			endpoint = c.cfg.DirectEndpoint + "/procedures/responses"
+			agentLabel = "operator-procedures"
+		}
+		if c.cfg.RequireDirectAuth {
+			agentLabel = "iq-channel"
+		}
 	} else {
 		endpoint = fmt.Sprintf("%s/agents/%s/endpoint/protocols/openai/responses?api-version=v1", c.cfg.ProjectEndpoint, c.cfg.AgentName)
 		agentLabel = c.cfg.AgentName
@@ -244,6 +331,12 @@ func (c *Client) Query(ctx context.Context, question string) (QueryResult, error
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	if direct && c.cfg.DirectAPIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.cfg.DirectAPIKey)
+	}
+	if c.cfg.PersonalEnabled {
+		req.Header.Set("X-IQ-Channel", c.cfg.SourceChannel)
+	}
 	if !direct {
 		// operator-agent-aks is a plain ClusterIP Service with no auth of
 		// its own (not exposed publicly); the Foundry-hosted path still
@@ -262,6 +355,7 @@ func (c *Client) Query(ctx context.Context, question string) (QueryResult, error
 		"direct", direct,
 		"previous_response_id", previousResponseID,
 	)
+	tracing.Inject(ctx, req.Header)
 	resp, err := c.client.Do(req)
 	if err != nil {
 		logQuery(ctx, slog.LevelWarn, "foundry_iq.query_failed",
@@ -277,6 +371,12 @@ func (c *Client) Query(ctx context.Context, question string) (QueryResult, error
 		return QueryResult{}, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		if retrievalSource != "" {
+			return QueryResult{}, fmt.Errorf("procedure retrieval failed: status=%d", resp.StatusCode)
+		}
+		if c.cfg.RequireDirectAuth {
+			return QueryResult{}, fmt.Errorf("IQ channel query failed: status=%d", resp.StatusCode)
+		}
 		logQuery(ctx, slog.LevelWarn, "foundry_iq.query_failed",
 			"agent_name", agentLabel,
 			"foundry_request_id", resp.Header.Get("x-request-id"),
@@ -293,7 +393,22 @@ func (c *Client) Query(ctx context.Context, question string) (QueryResult, error
 	if answer == "" {
 		answer = extractOutputText(parsed)
 	}
-	if c.cfg.MaxOutputChars > 0 && len(answer) > c.cfg.MaxOutputChars {
+	if retrievalSource != "" {
+		if parsed.RetrievalSource != retrievalSource || answer == "" || parsed.ID == "" {
+			return QueryResult{}, errors.New("procedure retrieval returned an incomplete response")
+		}
+		// Never truncate a section's qualifications or its source/version citations.
+		if len(answer) > c.cfg.MaxOutputChars {
+			return QueryResult{}, errors.New("procedure evidence exceeds the configured output limit")
+		}
+	}
+	if c.cfg.RequireDirectAuth && (answer == "" || parsed.ID == "") {
+		return QueryResult{}, errors.New("IQ channel returned an incomplete response")
+	}
+	if c.cfg.RequireDirectAuth && len([]rune(answer)) > c.cfg.MaxOutputChars {
+		return QueryResult{}, errors.New("IQ channel response exceeds the configured output limit")
+	}
+	if !c.cfg.RequireDirectAuth && c.cfg.MaxOutputChars > 0 && len(answer) > c.cfg.MaxOutputChars {
 		answer = answer[:c.cfg.MaxOutputChars] + "..."
 	}
 	logQuery(ctx, slog.LevelInfo, "foundry_iq.query_finished",
